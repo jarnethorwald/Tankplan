@@ -25,7 +25,19 @@
     } catch (e) {}
     return blank();
   }
+  var HAD_DATA = (function () { try { return localStorage.getItem(KEY) !== null; } catch (e) { return true; } })();
+  var TOURKEY = 'tankplan.tour';
+  var TOUR_AUTO = (function () { try { return !HAD_DATA && localStorage.getItem(TOURKEY) === null; } catch (e) { return false; } })();
   var S = loadState();
+  /* v38: Gemüse und Obst bei vorhandenen Lebensmitteln ohne Gruppe einmalig nachträglich erkennen (z. B. TK-Spinat aus Open Food Facts) */
+  (function () {
+    if (S.cfg.grpV38) return;
+    var chg = 0, byName = {};
+    S.custom.forEach(function (f) { if (!f.gr) { var g = T.guessGroup(f.n); if (g) { f.gr = g; f.u = Date.now(); chg++; } } byName[f.n] = f; });
+    S.meals.forEach(function (m) { var f = byName[m.name]; if (f && f.gr && !m.grp) { m.grp = f.gr; m.u = Date.now(); chg++; } });
+    S.cfg.grpV38 = 1; if (chg) S.cfg.grpN = chg;
+    try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {}
+  })();
   var view = 'heute', cur = T.today(), sel = null, selG = 100, ctx = null, dishOpen = false;
   var q = '', planText = '', planDesc = '', planTitle = '', planUpd = false, xFrom = T.addDays(T.today(), -6), xTo = T.today(), planDay = T.addDays(T.today(), 1), planTime = '', range = 30;
   var lastToday = T.today(), banner = '', busy = false, syncTimer = null, eanMsg = '', isyncBusy = false;
@@ -166,6 +178,7 @@
     });
     var wd = dels.filter(function (d) { return d.t === 'weights'; }).map(function (d) { return d.id; });
     if (wd.length) chain = chain.then(function () { return SB.rest('weights?id=in.(' + wd.join(',') + ')', { method: 'DELETE' }); }).catch(function () { dels.forEach(function (d) { if (d.t === 'weights') keepDel.push(d); }); });
+    chain = chain.then(function () { return pushShared(); });
     return chain.then(function () {
       S.last = start; S.del = S.del.filter(function (d) { return dels.indexOf(d) < 0 || keepDel.indexOf(d) >= 0; }); persist(); busy = false; return true;
     }).catch(function (e) { busy = false; throw e; });
@@ -192,6 +205,86 @@
     }));
     tasks.push(SB.rest('profile?select=data').then(function (r) { return r.json(); }).then(function (rows) { if (rows[0] && rows[0].data && !S.profileU) { S.profile = fixProfile(rows[0].data); } }));
     return Promise.all(tasks).then(function () { persist(); });
+  }
+
+  /* ---------- Gemeinsame Lebensmittel (v38): Tabelle shared_foods in Supabase (update-5.sql) ----------
+     Alles, was jemand selbst anlegt oder aus Open Food Facts übernimmt, kommt für alle in die direkte Suche.
+     Lesen darf jeder (auch ohne Konto), eintragen nur angemeldete Nutzer, vorhandene Einträge werden nie überschrieben. */
+  var SHKEY = 'tankplan.shared';
+  var SH = (function () { try { var j = JSON.parse(localStorage.getItem(SHKEY)); if (j && Array.isArray(j.list)) return j; } catch (e) {} return { list: [], last: '', t: 0, err: '' }; })();
+  var shBusy = null;
+  function saveSH() { try { localStorage.setItem(SHKEY, JSON.stringify(SH)); } catch (e) {} }
+  function shKey(f) {
+    if (f.ean) return 'e' + String(f.ean).replace(/\D/g, '');
+    return 'n' + T.norm(f.n).replace(/[^a-z0-9]+/g, '-').slice(0, 60) + '|' + r0(f.k) + '|' + r0(f.c) + '|' + r0(f.p) + '|' + r0(f.f);
+  }
+  function shData(f) {
+    var o = { n: String(f.n).slice(0, 80), k: +f.k || 0, c: +f.c || 0, p: +f.p || 0, f: +f.f || 0, fi: +f.fi || 0, gr: f.gr || '', co: f.co || '', v: f.v || '', pn: f.pn || 'Portion', pg: +f.pg || 100 };
+    if (f.fiMiss) o.fiMiss = true;
+    if (f.ean) o.ean = String(f.ean);
+    return o;
+  }
+  /* Eintrag vom Server prüfen und in ein Lebensmittel umwandeln (nie fremden Text ungeprüft übernehmen) */
+  function shClean(key, d) {
+    if (!d || typeof d !== 'object' || typeof d.n !== 'string') return null;
+    var n = d.n.trim().slice(0, 80); if (!n) return null;
+    function num(v, hi) { v = +v; return isFinite(v) && v >= 0 && v <= hi ? v : null; }
+    var k = num(d.k, 950), c = num(d.c, 100), p = num(d.p, 100), f = num(d.f, 100), fi = num(d.fi || 0, 100), pg = num(d.pg || 100, 3000);
+    if (k === null || c === null || p === null || f === null || fi === null || pg === null || pg < 1) return null;
+    var gr = d.gr === 'G' || d.gr === 'O' ? d.gr : '';
+    if (!gr) gr = T.guessGroup(n);
+    var o = { id: 'sh_' + key, sk: key, sh: 1, n: n, k: k, c: c, p: p, f: f, fi: fi, gr: gr, co: /^[roygbw]$/.test(d.co || '') ? d.co : '', v: String(d.v || '').replace(/[^A-Z]/g, '').slice(0, 6), pn: String(d.pn || 'Portion').slice(0, 20), pg: pg };
+    if (d.fiMiss) o.fiMiss = true;
+    if (d.ean && /^\d{6,14}$/.test(String(d.ean))) o.ean = String(d.ean);
+    o.nk = T.norm(n);
+    return o;
+  }
+  function shGet(path) {
+    var tk = S.auth ? SB.token().catch(function () { return CFG.SUPABASE_ANON_KEY; }) : Promise.resolve(CFG.SUPABASE_ANON_KEY);
+    return tk.then(function (t) {
+      return fetch(SB.url() + '/rest/v1/' + path, { headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: 'Bearer ' + t } })
+        .then(function (r) { if (!r.ok) return r.text().then(function (x) { throw new Error(r.status === 404 ? 'Die Tabelle shared_foods fehlt in Supabase (update-5.sql ausführen).' : x.slice(0, 160)); }); return r.json(); });
+    });
+  }
+  /* Neue gemeinsame Lebensmittel laden (höchstens alle 10 Minuten, force = jetzt). Rückgabe: Anzahl neuer Einträge. */
+  function pullShared(force) {
+    if (!SB.ready() || !navigator.onLine) return Promise.resolve(0);
+    if (shBusy) return shBusy;
+    if (!force && Date.now() - (SH.t || 0) < 600000) return Promise.resolve(0);
+    var added = 0, have = {};
+    SH.list.forEach(function (x) { have[x.sk] = 1; });
+    function page() {
+      var f = SH.last ? '&created_at=gt.' + encodeURIComponent(SH.last) : '';
+      return shGet('shared_foods?select=key,data,created_at&order=created_at.asc&limit=1000' + f).then(function (rows) {
+        if (!Array.isArray(rows)) throw new Error('Unerwartete Antwort vom Server.');
+        rows.forEach(function (r) {
+          if (!r || !r.key || have[r.key]) return;
+          var o = shClean(String(r.key).slice(0, 120), r.data); if (!o) return;
+          have[r.key] = 1; SH.list.push(o); added++;
+        });
+        if (rows.length) SH.last = rows[rows.length - 1].created_at;
+        if (rows.length >= 1000) return page();
+      });
+    }
+    shBusy = page().then(function () {
+      if (SH.list.length > 8000) SH.list = SH.list.slice(-8000);
+      SH.t = Date.now(); SH.err = ''; saveSH(); shBusy = null; return added;
+    }).catch(function (e) { SH.err = e.message || 'Nicht erreichbar'; SH.t = Date.now() - 540000; saveSH(); shBusy = null; return 0; });
+    return shBusy;
+  }
+  /* Eigene Lebensmittel (selbst angelegt oder aus Open Food Facts) zur gemeinsamen Liste beitragen */
+  function pushShared() {
+    if (!S.auth || S.cfg.shareFoods === false) return Promise.resolve();
+    if (S.cfg.shErrT && Date.now() - S.cfg.shErrT < 3600000) return Promise.resolve();
+    var t0 = Date.now(), since = S.cfg.shLast === undefined ? -1 : S.cfg.shLast, rows = [];
+    S.custom.forEach(function (f) { if ((f.u || 0) > since && f.n && !f.dish && !f.sh) rows.push({ key: shKey(f), data: shData(f) }); });
+    if (!rows.length) { S.cfg.shLast = t0; return Promise.resolve(); }
+    var chain = Promise.resolve();
+    for (var i = 0; i < rows.length; i += 200) (function (part) {
+      chain = chain.then(function () { return SB.rest('shared_foods?on_conflict=key', { method: 'POST', headers: { Prefer: 'resolution=ignore-duplicates,return=minimal' }, body: JSON.stringify(part) }); });
+    })(rows.slice(i, i + 200));
+    return chain.then(function () { S.cfg.shLast = t0; S.cfg.shErr = ''; S.cfg.shErrT = 0; S.cfg.shN = (S.cfg.shN || 0) + rows.length; })
+      .catch(function (e) { S.cfg.shErr = /relation|404|PGRST205|shared_foods/i.test(e.message) ? 'Die Tabelle shared_foods fehlt in Supabase (update-5.sql ausführen).' : String(e.message || 'Fehler').slice(0, 120); S.cfg.shErrT = Date.now(); });
   }
 
   /* ---------- intervals.icu ---------- */
@@ -260,7 +353,7 @@
     if (fib === null) fib = nz(n.fiber);
     if (fib === null && nz(n.fiber_serving) !== null && sq > 0) fib = nz(n.fiber_serving) / sq * 100;
     return { id: uid(), ean: String(code || p.code || ''), n: name + (brand && name.toLowerCase().indexOf(brand.toLowerCase()) < 0 ? ' (' + brand + ')' : ''), k: Math.max(0, k),
-      c: +n.carbohydrates_100g || 0, p: +n.proteins_100g || 0, f: +n.fat_100g || 0, fi: fib === null ? 0 : fib, fiMiss: fib === null, gr: '', co: '', v: '', pn: 'Portion', pg: sq > 0 && sq < 2000 ? sq : 100, u: Date.now() };
+      c: +n.carbohydrates_100g || 0, p: +n.proteins_100g || 0, f: +n.fat_100g || 0, fi: fib === null ? 0 : fib, fiMiss: fib === null, gr: T.guessGroup(name, p.categories_tags), co: '', v: '', pn: 'Portion', pg: sq > 0 && sq < 2000 ? sq : 100, u: Date.now() };
   }
   /* In die eigene Lebensmittelliste übernehmen (merkt sich Strichcode, vermeidet Doppelte) */
   function addOffFood(f) {
@@ -272,7 +365,7 @@
     off = { q: term, busy: true, res: [], msg: '' };
     var ctl = window.AbortController ? new AbortController() : null, to = setTimeout(function () { if (ctl) ctl.abort(); }, 15000);
     var url = 'https://world.openfoodfacts.org/cgi/search.pl?search_terms=' + encodeURIComponent(term) + '&search_simple=1&action=process&json=1&page_size=30&sort_by=unique_scans_n' +
-      '&tagtype_0=countries&tag_contains_0=contains&tag_0=germany&fields=code,product_name,product_name_de,brands,nutriments,serving_quantity';
+      '&tagtype_0=countries&tag_contains_0=contains&tag_0=germany&fields=code,product_name,product_name_de,brands,nutriments,serving_quantity,categories_tags';
     return fetch(url, ctl ? { signal: ctl.signal } : {}).then(function (r) { if (!r.ok) throw new Error('Open Food Facts antwortet mit ' + r.status + '.'); return r.json(); })
       .then(function (j) {
         clearTimeout(to);
@@ -304,7 +397,9 @@
   function lookupEan(ean) {
     ean = String(ean).replace(/\D/g, '');
     if (ean.length < 8) return Promise.reject(new Error('Der erkannte Strichcode ist ungültig. Bitte erneut scannen.'));
-    return fetch('https://world.openfoodfacts.org/api/v2/product/' + ean + '.json?fields=product_name,brands,nutriments,serving_quantity')
+    var known = S.custom.filter(function (x) { return x.ean === ean; })[0] || SH.list.filter(function (x) { return x.ean === ean; })[0];
+    if (known) return Promise.resolve(known);
+    return fetch('https://world.openfoodfacts.org/api/v2/product/' + ean + '.json?fields=product_name,brands,nutriments,serving_quantity,categories_tags')
       .then(function (r) { return r.json(); })
       .then(function (j) {
         if (j.status !== 1 || !j.product) throw new Error('Produkt nicht gefunden.');
@@ -396,7 +491,14 @@
   }
 
   /* ---------- Hilfen ---------- */
-  function allFoods() { return S.custom.concat(FOODS); }
+  var FOODN = null;
+  /* Suchliste: eigene, gemeinsame (von allen Nutzern), dann der feste Katalog. Gleiche Namen zählen nur einmal (der erste gewinnt). */
+  function allFoods() {
+    if (!FOODN) { FOODN = {}; FOODS.forEach(function (f) { FOODN[T.norm(f.n)] = 1; }); }
+    var seen = {}; S.custom.forEach(function (c) { seen[T.norm(c.n)] = 1; });
+    var sh = SH.list.filter(function (x) { if (seen[x.nk] || FOODN[x.nk]) return false; seen[x.nk] = 1; return true; });
+    return S.custom.concat(sh, FOODS);
+  }
   function recents() {
     var seen = {}, out = [];
     for (var i = S.meals.length - 1; i >= 0 && out.length < 8; i--) {
@@ -554,6 +656,23 @@
       '<button class="btn sm" data-a="donesave">Speichern</button><button class="btn ghost sm" data-a="donecancel">Abbrechen</button></div>';
   }
 
+  /* Kommentar zum Tag (v35): profile.notes[tag], steht im KI-Export und in der Trainer-Ansicht */
+  var noteT = 0;
+  function noteHtml() {
+    var v = (S.profile.notes && S.profile.notes[cur]) || '';
+    return '<section class="card" id="daynote"><div class="eyebrow">Kommentar zum Tag</div><label class="f" for="dn">Wie war dein Tag? Schlaf, Befinden, Besonderes<textarea id="dn" rows="3" maxlength="1000" placeholder="z. B. schlecht geschlafen, Rennen am Wochenende, Magen unruhig">' + esc(v) + '</textarea></label>' +
+      '<p class="note" id="dnstat" style="margin:6px 0 0">' + (v ? 'Gespeichert. ' : '') + 'Wird automatisch gespeichert und steht im KI-Export und in der Trainer-Ansicht.</p></section>';
+  }
+  function noteSet(day, v) {
+    var n = S.profile.notes || (S.profile.notes = {});
+    v = String(v).slice(0, 1000);
+    if (v.trim()) n[day] = v; else delete n[day];
+    var old = T.addDays(T.today(), -400); Object.keys(n).forEach(function (d) { if (d < old) delete n[d]; });
+    if (!Object.keys(n).length) delete S.profile.notes;
+    S.profileU = Date.now(); persist();
+    var st = document.getElementById('dnstat'); if (st) st.textContent = 'Wird gespeichert …';
+    clearTimeout(noteT); noteT = setTimeout(function () { schedSync(); var s2 = document.getElementById('dnstat'); if (s2) s2.textContent = 'Gespeichert. Steht im KI-Export und in der Trainer-Ansicht.'; }, 700);
+  }
   function lvlCard() {
     var n = curLvl(), bmr = T.bmr(S.profile), difference = r0(bmr * (T.PAL[4] - T.PAL[1]));
     var h = '<section class="card lvl"><div class="eyebrow">Alltagsaktivität am ' + esc(T.dayLabel(cur)) + ', ohne Training</div><div class="seg5" role="group" aria-label="Alltagsaktivität">';
@@ -611,6 +730,8 @@
       h += '<section class="card"><div class="eyebrow">Zusätzlich gegessen</div>' + r.match.extra.map(function (e) { return '<div class="item"><span>' + esc(e.t || '') + ' ' + esc(e.name) + cookHtml(e) + '</span><span>' + r0(e.c) + ' C</span></div>'; }).join('') + '</section>';
     }
 
+    h += noteHtml();
+
     var cols = Object.keys(st.cols);
     h += '<section class="card"><div class="eyebrow" style="margin-bottom:10px">Gemüse, Obst und Vitamine</div>' + macroRow('Gemüse', st.veg, T.GOALS.veg, 'var(--prot)') + macroRow('Obst', st.fruit, T.GOALS.fruit, 'var(--fat)') +
       '<div class="ampel">' + Object.keys(T.VITN).map(function (k) { return '<span class="pill ' + a.vit[k].lv + '"><i></i>' + esc(T.VITN[k]) + '</span>'; }).join('') + '</div>' +
@@ -651,6 +772,7 @@
     return (S.profile.lib || []).filter(function (x) { return x.title.trim().toLowerCase() === t; })[0] || null;
   }
   var PMODE_KEY = 'tankplan.planmode';
+  var planPromptShow = false;
   var planMode = (function () { try { return localStorage.getItem(PMODE_KEY) === 'text' ? 'text' : 'fields'; } catch (e) { return 'fields'; } })();
   var planF = { type: 'Rad', min: '', w: '', tss: '', kj: '', lv: 'auto' };
   function planFieldItem() {
@@ -720,7 +842,7 @@
       '<label class="f" for="plantime">Uhrzeit' + (planMode === 'fields' ? '' : ', wenn nichts in der Zeile steht') + '<input id="plantime" type="time" value="' + esc(planTime) + '"></label>' + (planMode === 'fields' ? planFieldsHtml() : '') +
       '<label class="f full" for="planlib">Einheit aus Bibliothek<select id="planlib">' + libOptions() + '</select></label>' +
       '<label class="f full" for="plantitle">Titel der Einheit<input id="plantitle" type="text" maxlength="80" autocomplete="off" placeholder="z. B. LIT 2h oder 30/30" value="' + esc(planTitle) + '"></label>' +
-      (planMode === 'text' ? '<label class="f full" for="plantext">Tag, Uhrzeit, Dauer (eine Zeile pro Einheit)<textarea id="plantext" rows="2" placeholder="morgen 17:30 120 min&#10;Sa 9 Uhr 90 min&#10;(ohne Titel: Rad Intervalle 75 min 90 TSS 650 kJ)">' + esc(planText) + '</textarea></label>' : '') +
+      (planMode === 'text' ? '<label class="f full" for="plantext">Tag, Uhrzeit, Dauer (eine Zeile pro Einheit)<textarea id="plantext" rows="2" placeholder="morgen 17:30 120 min&#10;Sa 9 Uhr 90 min&#10;(ohne Titel: Rad Intervalle 75 min 90 TSS 650 kJ)">' + esc(planText) + '</textarea></label>' + '<div class="full"><button type="button" class="btn ghost sm" data-a="plancopy">KI-Anweisung für den Screenshot kopieren</button></div>' + (planPromptShow ? '<label class="f full" for="planprompt">Zum Kopieren markieren und in die KI einfügen<textarea id="planprompt" rows="6" readonly>' + esc(PLAN_PROMPT) + '</textarea></label>' : '') : '') +
       '<label class="f full" for="plandesc">TP-Beschreibung (Schritte aus TrainingPeaks). Bei gewählter Vorlage vorausgefüllt und änderbar, zum Beispiel „Repeat 8 times“ auf 10<textarea id="plandesc" placeholder="Warm up 15 min @ 150-180 W&#10;Repeat 8 times&#10;Hard 30 sec @ 360-435 W&#10;Easy 30 sec @ 150-180 W&#10;Cool Down 7 min @ 120-180 W">' + esc(planDesc) + '</textarea></label>' +
       '<label class="chk full"><input type="checkbox" id="planupd"' + (planUpd ? ' checked' : '') + '> Vorlage mit dieser Beschreibung aktualisieren</label>' +
       '<label class="chk full"><input type="checkbox" id="plandone"' + (planDone ? ' checked' : '') + '> Bereits absolviert (nachträglich eintragen, z. B. „gestern Stabi 50 min“)</label>' +
@@ -783,7 +905,7 @@
     if (!list.length) return sh + (q.trim() ? (sh ? '' : '<div class="empty">Im eigenen Bestand nichts gefunden. Suche unten in Open Food Facts, lege das Lebensmittel selbst an oder scanne den Strichcode.</div>') + offHtml() : '');
     var head = q.trim() ? (sh ? '<div class="eyebrow" style="margin:10px 0 4px">Lebensmittel</div>' : '') : '<div class="eyebrow" style="margin:10px 0 4px">Zuletzt gegessen</div>';
     return sh + head + '<div class="res">' + list.map(function (f) {
-      return '<button data-a="pick" data-n="' + esc(f.n) + '">' + esc(f.n) + '<span>' + r0(f.k) + ' kcal · ' + de(f.c, 1) + ' C</span></button>';
+      return '<button data-a="pick" data-n="' + esc(f.n) + '">' + esc(f.n) + '<span>' + r0(f.k) + ' kcal · ' + de(f.c, 1) + ' C' + (f.sh ? ' · geteilt' : '') + '</span></button>';
     }).join('') + '</div>' + (q.trim() ? offHtml() : '');
   }
   function selPreview() {
@@ -855,6 +977,7 @@
       else h += '<section class="card sel" id="selcard"><b>' + esc(sel.n) + '</b><div class="note">' + r0(sel.k) + ' kcal · ' + de(sel.c, 1) + ' C · ' + de(sel.p, 1) + ' P · ' + de(sel.f, 1) + ' F · ' + de(sel.fi || 0, 1) + ' Ballaststoffe je 100 g</div>' +
         '<div class="form" style="margin-top:10px"><label class="f" for="g">Menge in g<input id="g" type="number" inputmode="decimal" min="1" value="' + selG + '"></label>' +
         (S.custom.some(function (x) { return x.id === sel.id; }) ? '<label class="f" for="sel-fi">Ballaststoffe je 100 g' + (sel.fiMiss ? ' (fehlt bei Open Food Facts, bitte ergänzen)' : '') + '<input id="sel-fi" type="number" inputmode="decimal" min="0" step="0.1" value="' + (sel.fi || 0) + '"></label>' : '') +
+        (S.custom.some(function (x) { return x.id === sel.id; }) ? '<label class="f" for="sel-gr">Zählt als<select id="sel-gr"><option value=""' + (sel.gr ? '' : ' selected') + '>Sonstiges</option><option value="G"' + (sel.gr === 'G' ? ' selected' : '') + '>Gemüse</option><option value="O"' + (sel.gr === 'O' ? ' selected' : '') + '>Obst</option></select></label>' : '') +
         '<div class="chips" style="align-self:end"><button class="chip" data-a="portion" data-m="0.5">½ ' + esc(sel.pn) + '</button><button class="chip" data-a="portion" data-m="1">1 ' + esc(sel.pn) + ' (' + sel.pg + ' g)</button><button class="chip" data-a="portion" data-m="2">2×</button></div>' +
         (isVO(sel.gr) ? '<div class="full"><div class="eyebrow" style="margin-bottom:6px">Zubereitung</div><div class="chips" role="group" aria-label="Zubereitung"><button type="button" class="chip' + (selCook ? '' : ' on') + '" data-a="cook" data-v="" aria-pressed="' + !selCook + '">roh</button><button type="button" class="chip' + (selCook ? ' on' : '') + '" data-a="cook" data-v="g" aria-pressed="' + selCook + '">gegart / gekocht</button></div></div>' : '') + '</div>' +
         '<div class="note" id="selprev">' + selPreview() + '</div><div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-a="addmeal">Zu ' + esc(T.slotLabel(ctx.kind, ctx.inst)) + ' hinzufügen</button><button class="btn ghost" data-a="cancelsel">Abbrechen</button></div></section>';
@@ -863,10 +986,10 @@
     h += barcodeCard();
     h += '<details class="card"><summary><b>Eigenes Lebensmittel anlegen</b></summary><form class="form" id="customform" style="margin-top:12px">' +
       '<label class="f full" for="c-n">Name<input id="c-n" type="text" required maxlength="60"></label>' +
-      '<label class="f" for="c-k">kcal je 100 g<input id="c-k" type="number" inputmode="decimal" min="0" value="0"></label><label class="f" for="c-c">Carbs je 100 g<input id="c-c" type="number" inputmode="decimal" min="0" value="0"></label>' +
-      '<label class="f" for="c-p">Eiweiß je 100 g<input id="c-p" type="number" inputmode="decimal" min="0" value="0"></label><label class="f" for="c-f">Fett je 100 g<input id="c-f" type="number" inputmode="decimal" min="0" value="0"></label>' +
+      '<label class="f" for="c-k">kcal je 100 g<input id="c-k" type="number" inputmode="decimal" min="0" step="any" value="0"></label><label class="f" for="c-c">Carbs je 100 g<input id="c-c" type="number" inputmode="decimal" min="0" step="any" value="0"></label>' +
+      '<label class="f" for="c-p">Eiweiß je 100 g<input id="c-p" type="number" inputmode="decimal" min="0" step="any" value="0"></label><label class="f" for="c-f">Fett je 100 g<input id="c-f" type="number" inputmode="decimal" min="0" step="any" value="0"></label>' +
       '<label class="f" for="c-fi">Ballaststoffe je 100 g<input id="c-fi" type="number" inputmode="decimal" min="0" step="0.1" value="0"></label>' +
-      '<label class="f full" for="c-g">Zählt als<select id="c-g"><option value="">Sonstiges</option><option value="G">Gemüse</option><option value="O">Obst</option></select></label>' +
+      '<label class="f full" for="c-g">Zählt als<select id="c-g"><option value="auto">Automatisch (nach dem Namen)</option><option value="">Sonstiges</option><option value="G">Gemüse</option><option value="O">Obst</option></select></label>' +
       '<button class="btn full" type="submit">Speichern und auswählen</button></form></details></div>';
     return h;
   }
@@ -972,14 +1095,42 @@
     return h;
   }
 
+  /* Makros: Prozent der Kalorien oder g pro kg Körpergewicht (v38) */
+  function macroCardHtml(p, pctNow, autoRest) {
+    var gm = p.macroMode === 'gkg' && T.macroGkg(p), w = p.w || 70, L = T.GKG_LIM;
+    var h = '<section class="card form" id="macrocard"><div class="full eyebrow">Makros</div><div class="full seg" role="group" aria-label="Einheit der Makros">' +
+      [['pct', 'Prozent der Kalorien'], ['gkg', 'g pro kg Körpergewicht']].map(function (x) { return '<button type="button" data-a="macromode" data-k="' + x[0] + '" aria-pressed="' + ((x[0] === 'gkg') === !!gm) + '">' + x[1] + '</button>'; }).join('') + '</div>';
+    if (gm) {
+      var tn = T.target(p, [], [], (p.lvls || {})[T.today()]);
+      h += '<label class="f" for="p-gk-p">Eiweiß (g pro kg)<input id="p-gk-p" type="number" inputmode="decimal" min="' + L.p[0] + '" max="' + L.p[1] + '" step="0.1" value="' + gm.p + '"></label>' +
+        '<label class="f" for="p-gk-f">Fett (g pro kg)<input id="p-gk-f" type="number" inputmode="decimal" min="' + L.f[0] + '" max="' + L.f[1] + '" step="0.1" value="' + gm.f + '"></label>' +
+        '<div class="full note" style="margin:0">Bei ' + w + ' kg sind das <b>' + r0(gm.p * w) + ' g Eiweiß</b> und <b>' + r0(gm.f * w) + ' g Fett</b> an jedem Tag. Kohlenhydrate sind der Rest deines Kalorienziels. An einem Ruhetag sind das etwa ' + tn.c + ' g (' + String(tn.gkg).replace('.', ',') + ' g pro kg), an Trainingstagen steigen sie mit dem Training. Eiweiß und Fett bleiben immer gleich.</div>';
+    } else {
+      h += '<label class="f" for="p-pct-p">Eiweiß (% der kcal)<input id="p-pct-p" type="number" inputmode="decimal" min="5" max="45" step="1" value="' + pctNow.p + '"></label>' +
+        '<label class="f" for="p-pct-f">Fett (% der kcal)<input id="p-pct-f" type="number" inputmode="decimal" min="10" max="55" step="1" value="' + pctNow.f + '"></label>' +
+        '<div class="full note" style="margin:0">Kohlenhydrate: <b>' + pctNow.c + ' %</b> (der Rest). Die Prozente gelten für jeden Tag, bezogen auf dein Kalorienziel. An Trainingstagen steigt das Ziel durch das Training, und damit steigen alle drei Makros mit.' + (p.macroPct ? '' : ' Aktuell sind die automatischen Werte aktiv. Sobald du ein Feld änderst, gelten deine Prozente.') + '</div>';
+    }
+    return h + (p.macroPct || gm ? '<button type="button" class="btn ghost full" data-a="resetmacros">Automatische Verteilung wiederherstellen</button>' : '') + '</section>';
+  }
+  /* Gemeinsame Lebensmittel: Einstellung und Stand (v38) */
+  function sharedHtml() {
+    if (!SB.ready()) return '';
+    var on = S.cfg.shareFoods !== false, err = SH.err || S.cfg.shErr || '';
+    return '<section class="card" id="sharedcard"><div class="eyebrow">Gemeinsame Lebensmittel</div>' +
+      '<p class="note">Lebensmittel, die du selbst anlegst oder aus Open Food Facts übernimmst, erscheinen bei allen Tankplan-Nutzern direkt in der Suche, und du findest umgekehrt deren Lebensmittel (in der Liste mit „geteilt“ markiert). Geteilt werden nur Name und Nährwerte, keine Mahlzeiten und nichts über dich. Aktuell: <b>' + SH.list.length + '</b> Lebensmittel von anderen' + (S.cfg.shN ? ', <b>' + S.cfg.shN + '</b> von dir geteilt' : '') + '.</p>' +
+      (S.auth ? '<label class="chk"><input type="checkbox" id="sh-on"' + (on ? ' checked' : '') + '> Meine Lebensmittel mit allen teilen</label>' : '<p class="note">Zum Teilen eigener Lebensmittel bitte anmelden. Lesen geht auch ohne Konto.</p>') +
+      (err ? '<p class="note scanner-error">' + esc(err) + '</p>' : '') +
+      '<button type="button" class="btn ghost sm" data-a="shpull" style="margin-top:8px">Jetzt aktualisieren</button></section>';
+  }
   function viewProfil() {
     var p = S.profile, hasSb = SB.ready(), link = S.cfg.token ? new URL('trainer.html?t=' + S.cfg.token, location.href).href : '';
     var mt = Object.assign({}, T.DEF_MT, p.mt || {});
-    var autoProfile = Object.assign({}, p); delete autoProfile.macroPct;
+    var autoProfile = Object.assign({}, p); delete autoProfile.macroPct; delete autoProfile.macroGkg; delete autoProfile.macroMode;
     var autoRest = T.target(autoProfile, [], [], (p.lvls || {})[T.today()]);
     var pctNow = T.macroPct(p) || { p: r0(400 * autoRest.p / autoRest.kcal), f: r0(900 * autoRest.f / autoRest.kcal) };
     pctNow.c = 100 - pctNow.p - pctNow.f;
     var h = '<div class="top"><div><div class="brand">Profil</div><div class="date">Grundumsatz ca. ' + r0(T.bmr(p)) + ' kcal</div></div></div>' + bannerHtml();
+    h += tourCardHtml();
     h += rulesHtml();
     h += splitsHtml();
     h += designHtml();
@@ -1008,11 +1159,8 @@
       '<label class="f full" for="p-mnw">Die Essenspause gilt<select id="p-mnw"><option value=""' + (mt.nw === '1' ? '' : ' selected') + '>an jedem Tag</option><option value="1"' + (mt.nw === '1' ? ' selected' : '') + '>nur Montag bis Freitag</option></select></label>' +
       '<p class="note full" style="margin:0">Der Mahlzeitenplan hält sich an diese Zeiten. Einheiten vor dem Training legt er auf eine passende Mahlzeit (auch den Snack), statt eine zusätzliche einzuschieben. In der Essenspause (zum Beispiel Unterricht) schlägt er nichts vor. Das Feld leer lassen schaltet die Pause aus.</p></section>';
 
-    h += '<section class="card form"><div class="full eyebrow">Makros in Prozent der Kalorien</div>' +
-      '<label class="f" for="p-pct-p">Eiweiß (% der kcal)<input id="p-pct-p" type="number" inputmode="decimal" min="5" max="45" step="1" value="' + pctNow.p + '"></label>' +
-      '<label class="f" for="p-pct-f">Fett (% der kcal)<input id="p-pct-f" type="number" inputmode="decimal" min="10" max="55" step="1" value="' + pctNow.f + '"></label>' +
-      '<div class="full note" style="margin:0">Kohlenhydrate: <b>' + pctNow.c + ' %</b> (der Rest). Die Prozente gelten für jeden Tag, bezogen auf dein Kalorienziel. An Trainingstagen steigt das Ziel durch das Training, und damit steigen alle drei Makros mit.' + (p.macroPct ? '' : ' Aktuell sind die automatischen Werte aktiv. Sobald du ein Feld änderst, gelten deine Prozente.') + '</div>' +
-      (p.macroPct ? '<button type="button" class="btn ghost full" data-a="resetmacros">Automatische Verteilung wiederherstellen</button>' : '') + '</section>';
+    h += macroCardHtml(p, pctNow, autoRest);
+    h += sharedHtml();
 
     h += '<section class="card form"><div class="full eyebrow">intervals.icu</div>'+
       '<label class="f" for="i-id">Athleten-ID<input id="i-id" type="text" placeholder="0 oder i12345" value="' + esc(S.cfg.iid) + '"></label>' +
@@ -1049,6 +1197,7 @@
     var items = [['heute', 'Heute'], ['plan', 'Plan'], ['log', 'Essen'], ['aus', 'Auswertung'], ['profil', 'Profil']];
     if (view === 'profil') fillVersion();
     document.getElementById('tabs').innerHTML = items.map(function (t) { return '<button data-a="tab" data-t="' + t[0] + '"' + (view === t[0] ? ' aria-current="page"' : '') + '>' + t[1] + '</button>'; }).join('');
+    if (typeof tour !== 'undefined' && tour) tourHl();
   }
 
   /* ---------- Mahlzeit als Grafik exportieren (v28) ---------- */
@@ -1417,7 +1566,7 @@
   }
 
   /* ---------- Mahlzeit auf mehrere Uhrzeiten aufteilen (v29), Fenster hinter den drei Punkten ---------- */
-  var APP_VERSION = 33;
+  var APP_VERSION = 38;
   var SPLIT_KEYS = ['frueh', 'mittag', 'abend', 'snack'], SPLIT_MT = { frueh: 'b', mittag: 'l', abend: 'd', snack: 's' };
   var SPLIT_PRE = { 2: [[50, 50], [60, 40], [70, 30], [30, 70]], 3: [[34, 33, 33], [50, 25, 25], [25, 50, 25], [40, 30, 30]], 4: [[25, 25, 25, 25], [40, 20, 20, 20]] };
   var mo = null, lastSplit = null;
@@ -1711,11 +1860,205 @@
     if (row && row.plan && row.plan.pid) pmOpen(row.plan.pid, trigger); else moOpenKey(key, trigger);
   }
 
+
+  /* ---------- Tutorial (v35) ---------- */
+  var tour = null;
+  function tourSet(v) { try { localStorage.setItem(TOURKEY, v); } catch (e) {} }
+  var TOPICS = [['start', 'Was ist Tankplan?'], ['heute', 'Die Heute-Ansicht'], ['profil', 'Profil einrichten'], ['konto', 'Konto, Trainer-Link und mehr'], ['essen', 'Mahlzeiten und Essen'], ['plan', 'Training eintragen'], ['aus', 'Auswertung und Gewicht']];
+  var PLAN_PROMPT = 'Ich schicke dir einen Screenshot meines Trainingsplans. Schreibe jede Einheit in eine eigene Zeile, ohne Kommas, in genau diesem Format: Datum Uhrzeit Dauer min Titel TSS kJ. Beispiel: 09.11.2026 17:30 90 min Rad Intervalle 75 TSS 650 kJ. Nimm das Datum als TT.MM.JJJJ. Steht kein Datum im Screenshot, nimm den Wochentag (Mo, Di, Mi, Do, Fr, Sa, So). Steht im Screenshot keine Uhrzeit, frage mich einmal nach den Uhrzeiten, bevor du die Zeilen ausgibst. Lass TSS oder kJ weg, wenn sie nicht im Screenshot stehen. Gib nur die Zeilen aus, ohne Text davor oder danach.';
+  /* Hilfen: Elemente finden */
+  function tq(sl) { try { return document.querySelector(sl); } catch (e) { return null; } }
+  function tcard(sl) { var e = tq(sl); return e ? (e.closest('.card') || e) : null; }
+  function thead(txt) { var l = document.querySelectorAll('.sec-head'); for (var i = 0; i < l.length; i++) if (l[i].textContent.indexOf(txt) === 0) return l[i]; return null; }
+  function tsection(txt) { var h = thead(txt); if (!h) return null; var out = [h], n = h.nextElementSibling; while (n && !n.classList.contains('sec-head')) { out.push(n); n = n.nextElementSibling; } return out; }
+  function teyebrow(txt) { var l = document.querySelectorAll('.card .eyebrow'); for (var i = 0; i < l.length; i++) if (l[i].textContent.indexOf(txt) === 0) return l[i].closest('.card'); return null; }
+  function tfirstMeal() { var r = T.analyze(model(), cur, cur)[0], rows = mealRows(r); return rows.length ? rows[0].key : ''; }
+  var TSTEPS = [
+    { t: 'start', v: 'heute', title: 'Willkommen bei Tankplan', text: 'Tankplan rechnet dir für jeden Tag aus, wie viele <b>Kohlenhydrate, wie viel Eiweiß und Fett</b> du essen solltest, abhängig von deinem Training, und verteilt das auf deine Mahlzeiten. Du trägst Training und Essen ein, die App zeigt dir, was noch offen ist. Das Tutorial geht in Ruhe durch alles und dauert etwa 5 Minuten. Du kannst es jederzeit schließen und später im Profil wieder öffnen.' },
+    { t: 'start', v: 'heute', sel: '#tabs', title: 'Die fünf Bereiche', text: 'Unten siehst du die Leiste mit den <b>fünf Bereichen</b> der App. Wir schauen sie jetzt von links nach rechts kurz an. Danach gehen wir jeden Bereich in Ruhe durch. Immer wenn wir in einen anderen Bereich wechseln, markiere ich den Reiter unten und sage es dir.' },
+    { t: 'start', v: 'heute', sel: '#tabs [data-t=heute]', title: '1. Reiter: Heute', text: '<b>Heute</b> ist deine Startseite: Tagesziel, Soll und Ist, Training und Mahlzeitenplan für den gewählten Tag, dazu ein Kommentar zum Tag.' },
+    { t: 'start', v: 'heute', sel: '#tabs [data-t=plan]', title: '2. Reiter: Plan', text: 'Im <b>Plan</b> trägst du kommendes Training ein, damit die App deinen Bedarf und deine Mahlzeiten danach ausrichten kann.' },
+    { t: 'start', v: 'heute', sel: '#tabs [data-t=log]', title: '3. Reiter: Essen', text: 'Unter <b>Essen</b> trägst du ein, was du gegessen hast, Mahlzeit für Mahlzeit.' },
+    { t: 'start', v: 'heute', sel: '#tabs [data-t=aus]', title: '4. Reiter: Auswertung', text: 'Die <b>Auswertung</b> zeigt Verläufe über Tage und Wochen, dein Körpergewicht und den Export für die KI.' },
+    { t: 'start', v: 'heute', sel: '#tabs [data-t=profil]', title: '5. Reiter: Profil', text: 'Im <b>Profil</b> stellst du dich und die App ein: deine Daten, Essenszeiten, Konto, Regeln. Hier findest du auch dieses Tutorial wieder.' },
+
+    { t: 'heute', v: 'heute', sel: '#tabs [data-t=heute]', title: 'Weiter mit: Heute', text: 'Wir beginnen mit dem Reiter <b>Heute</b> (unten markiert), der Startseite der App.' },
+    { t: 'heute', v: 'heute', sel: '.daynav', title: 'Tage wechseln', text: 'Oben links steht das Datum des Tages, der gerade offen ist. Mit <b>‹</b> und <b>›</b> gehst du einen Tag zurück oder vor, mit dem <b>Punkt</b> springst du zurück auf heute. So planst du kommende Tage und trägst Vergangenes nach. Alles darunter gilt immer für den gewählten Tag.' },
+    { t: 'heute', v: 'heute', sel: '.lvl', card: true, title: 'Alltagsaktivität', text: 'Stelle hier ein, wie aktiv dein Tag <b>abgesehen vom Training</b> ist, von Stufe 1 bis 5 (zum Beispiel Schule oder Büro gegenüber körperlicher Arbeit). Das verändert dein Kalorienziel. Das Training kommt extra dazu.' },
+    { t: 'heute', v: 'heute', sel: '.hero', title: 'Dein Tagesziel', text: 'Die große Zahl sind deine <b>Carbs in Gramm</b> für diesen Tag, darunter steht, wie viel noch offen ist. In der Zeile darunter: das <b>Kalorienziel</b>, wie viel davon Alltag und wie viel Training ist und wie viel du schon gegessen hast. Oben steht der Tagestyp (zum Beispiel Trainingstag) und die Carbs pro kg Körpergewicht.' },
+    { t: 'heute', v: 'heute', sel: '.macro', card: true, title: 'Die Balken', text: 'Die Balken zeigen für <b>Kohlenhydrate, Eiweiß, Fett und Ballaststoffe</b>, wie viel du schon gegessen hast und wie hoch dein Ziel ist, zum Beispiel 120 / 252 g. Mit jedem Eintrag füllt sich der Balken.' },
+    { t: 'heute', v: 'heute', sel: '.si', card: true, title: 'Soll und Ist', text: 'Hier stehen <b>Soll</b> und <b>Ist</b> nebeneinander. <b>Soll</b> ist das, was du laut Tagesziel heute essen solltest. <b>Ist</b> ist das, was du eingetragen hast. Beides als Kuchendiagramm mit Gramm und dem Anteil an den Kalorien. Dieses Soll und Ist begegnet dir später bei jeder Mahlzeit wieder.' },
+    { t: 'heute', v: 'heute', sel: '.chart', card: true, title: 'Essens-Timing', text: 'Das Diagramm zeigt über den Tag, <b>wann du wie viel essen solltest</b> (gestrichelte Balken) und was du gegessen hast (farbige Balken). Die Linie ist eine geschätzte Blutzuckerkurve aus Mahlzeiten und Training, kein Messwert.' },
+    { t: 'heute', v: 'heute', els: function () { return tsection('Training'); }, title: 'Training des Tages', text: 'Hier stehen die <b>geplanten und absolvierten Einheiten</b> des Tages mit Uhrzeit, Dauer und Verbrauch. Daraus entsteht dein Mehrbedarf an Carbs rund ums Training. Eine geplante Einheit markierst du hier als absolviert, sobald du sie gemacht hast. Neues Training trägst du im Reiter <b>Plan</b> ein.' },
+    { t: 'heute', v: 'heute', els: function () { var a = [thead('Mahlzeitenplan'), tq('.mealtog')]; return a.filter(Boolean); }, title: 'Der Mahlzeitenplan', text: 'Das Herzstück: Tankplan verteilt dein Tagesziel auf einzelne Mahlzeiten und <b>rechnet für jede die Nährwerte</b> aus (Carbs, Eiweiß, Fett). Wie viel wann, hängt von der Uhrzeit und deinem Training ab, denn vor und nach dem Training isst du anders als sonst. Mit dem Schalter zeigst du den Vorschlag (Soll), das Gegessene (Ist) oder beides.' },
+    { t: 'heute', v: 'heute', sel: '.slot', card: true, title: 'So liest du eine Mahlzeit', text: 'Links steht das <b>Soll</b> mit Uhrzeit und Gramm für Carbs, Eiweiß und Fett, rechts das <b>Ist</b> mit dem, was du eingetragen hast. Oben rechts zeigt ein Prozentwert, wie viel vom Carb-Ziel der Mahlzeit erreicht ist. Der Satz darunter sagt, worauf es bei dieser Mahlzeit ankommt. Mit <b>Eintragen</b> fügst du Essen hinzu.' },
+    { t: 'heute', v: 'heute', sel: '#daynote', card: true, title: 'Kommentar zum Tag', text: 'Hier kannst du zu <b>jedem Tag einen Kommentar</b> schreiben, zum Beispiel: schlecht geschlafen, krank, Rennen, Stress oder etwas Besonderes beim Essen. Er gehört zu dem Tag, den du oben gewählt hast, und wird automatisch gespeichert.' },
+    { t: 'heute', v: 'heute', sel: '#daynote', card: true, title: 'Wozu der Kommentar gut ist', text: 'Dein Kommentar steht im <b>Export für die KI-Analyse</b>, damit die KI Auffälligkeiten erklären kann, zum Beispiel warum du an einem Tag wenig gegessen hast. Außerdem sieht ihn dein Trainer in der <b>Trainer-Ansicht</b>, damit er den Hintergrund zu den Zahlen kennt.' },
+    { t: 'heute', v: 'heute', find: function () { return teyebrow('Gemüse, Obst'); }, title: 'Gemüse, Obst und Vitamine', text: 'Ganz unten prüft die App, ob du genug <b>Gemüse und Obst</b> gegessen hast. Die Ampel zeigt pro Vitamin, ob reichlich Lebensmittel damit dabei waren (grün). Das ist eine Einschätzung aus deinem Logbuch, kein Messwert.' },
+
+    { t: 'profil', v: 'profil', sel: '#tabs [data-t=profil]', title: 'Weiter mit: Profil', text: 'Jetzt wechseln wir in den Reiter <b>Profil</b> (unten markiert). Dort stellst du ein, wer du bist, wann du isst und wie die App rechnet.' },
+    { t: 'profil', v: 'profil', sel: '#profform', card: true, title: 'Dein Profil', text: 'Trage <b>Gewicht, Größe, Alter, Geschlecht und dein Ziel</b> (Abnehmen, Halten, Aufbauen) ein. Daraus berechnet Tankplan deinen Grundumsatz und dein Grundziel. Alle Eingaben werden automatisch gespeichert.' },
+    { t: 'profil', v: 'profil', sel: '#p-ftp', card: true, title: 'FTP und Trainingszonen', text: 'Fährst du Rad? Dann trage deine <b>FTP in Watt</b> ein. Damit rechnet die App Training (TSS) in Leistung und Kalorienverbrauch um. Die Zonen wie LIT oder MIT sind Prozent deiner FTP und lassen sich anpassen.' },
+    { t: 'profil', v: 'profil', sel: '#p-mb', card: true, title: 'Übliche Essenszeiten', text: 'Lege fest, wann du <b>frühstückst, zu Mittag und zu Abend isst</b>. Der Mahlzeitenplan richtet sich danach. Unter „Keine Mahlzeit von … bis …“ kannst du eine Essenspause sperren, zum Beispiel für den Unterricht.' },
+    { t: 'profil', v: 'profil', sel: '#macrocard', card: true, title: 'Makros: Prozent oder g pro kg', text: 'Hier stellst du ein, wie sich deine Kalorien auf <b>Eiweiß, Fett und Kohlenhydrate</b> verteilen, entweder in <b>Prozent der Kalorien</b> oder in <b>Gramm pro Kilogramm Körpergewicht</b>, zum Beispiel 2 g Eiweiß pro kg. Lässt du die automatischen Werte, passt Tankplan das selbst an. Der Rest an Kalorien sind Kohlenhydrate.' },
+    { t: 'profil', v: 'profil', sel: '[data-a=rlcopy]', card: true, title: 'Eigene Regeln mit KI', text: 'Tippe auf <b>Anleitung für die KI kopieren</b>, füge sie in eine KI wie ChatGPT oder Claude ein und schreibe dazu, was du möchtest, zum Beispiel mehr Eiweiß am Abend. Die KI antwortet mit einem Regelblock. Den fügst du bei Schritt 2 ein, tippst auf <b>Prüfen</b> und dann auf <b>Übernehmen und speichern</b>. Die KI läuft in deiner eigenen KI-App, Tankplan schickt nichts selbst dorthin.' },
+
+    { t: 'konto', v: 'profil',
+      find: function () { return !SB.ready() ? teyebrow('Konto und Trainer') : (S.auth ? tcard('[data-a=syncnow]') : tq('#authform')); },
+      title: function () { return !SB.ready() ? 'Konto' : (S.auth ? 'Du bist angemeldet' : 'Anmelden und sichern'); },
+      text: function () {
+        if (!SB.ready()) return 'In dieser Version ist die Anmeldung nicht eingerichtet. Deine Daten bleiben nur <b>in diesem Browser auf diesem Gerät</b>. Löschst du die Browserdaten, sind sie weg.';
+        if (S.auth) return 'Mit <b>Jetzt sichern</b> speicherst du deine Daten auf dem Server, mit <b>Vom Server laden</b> holst du sie auf einem anderen Gerät. Die App sichert auch von selbst, wenn du online bist.';
+        return 'Mit einem Konto sicherst du deine Daten und kannst sie auf mehreren Geräten nutzen. Gib <b>E-Mail und ein Passwort</b> (mindestens 8 Zeichen) ein und tippe auf <b>Neu registrieren</b>. Beim nächsten Mal genügt <b>Anmelden</b>. Ohne Konto bleiben die Daten nur auf diesem Gerät und können verloren gehen.';
+      } },
+    { t: 'konto', v: 'profil',
+      find: function () { return SB.ready() && S.auth ? tcard('[data-a=newlink], [data-a=copylink]') : (SB.ready() ? tq('#authform') : teyebrow('Konto und Trainer')); }, title: 'Trainer-Link',
+      text: function () { return SB.ready() && S.auth ? 'Mit <b>Link erstellen</b> bekommt dein Trainer einen Zugang: Er sieht Ernährung, Carb-Ziele, Training und deine Kommentare zu den Tagen, nur lesend und ohne Konto. Mit „Link erneuern“ wird der alte Link ungültig.' : 'Sobald du angemeldet bist, kannst du hier einen Link für deinen Trainer erstellen. Er sieht Ernährung, Carb-Ziele, Training und deine Kommentare zu den Tagen, nur lesend und ohne Konto.'; } },
+    { t: 'konto', v: 'profil', sel: '[data-a=design]', card: true, title: 'Design', text: 'Wähle Farben für die App. Das gilt nur auf diesem Gerät.' },
+    { t: 'konto', v: 'profil', sel: '[data-a=reset]', title: 'Alle Daten löschen', text: 'Ganz unten löschst du alle Daten auf diesem Gerät. Benutze das nur, wenn du ganz neu anfangen möchtest.' },
+
+    { t: 'essen', v: 'log', sel: '#tabs [data-t=log]', title: 'Weiter mit: Essen', text: 'Jetzt wechseln wir in den Reiter <b>Essen</b> (unten markiert). Hier trägst du ein, was du gegessen hast.' },
+    { t: 'essen', v: 'log', sel: '.eat', title: 'Deine Mahlzeiten', text: 'Im Reiter <b>Essen</b> trägst du ein, was du isst. Jede Karte ist eine Mahlzeit des Tages, sortiert nach Uhrzeit, mit dem Carb-Ziel. Sobald du Essen einträgst, zeigt die Karte Carbs, Eiweiß, Fett, Kalorien und die Lebensmittel.' },
+    { t: 'essen', v: 'log', sel: '[data-a=nmopen]', title: 'Weitere Mahlzeit hinzufügen', text: 'Brauchst du eine Mahlzeit, die noch nicht in der Liste steht, zum Beispiel einen zweiten Snack? Tippe unten auf <b>Mahlzeit hinzufügen</b>, wähle die Art und die Uhrzeit und tippe auf <b>In Übersicht einfügen</b>. Die neue Mahlzeit erscheint in der Liste.' },
+    { t: 'essen', v: 'log', sel: '.eat [data-a=openmeal]', title: 'Essen zu einer Mahlzeit hinzufügen', text: 'Um Essen einzutragen, tippst du bei der passenden Mahlzeit rechts auf das <b>Plus</b>. Darunter öffnet sich die Eingabe.' },
+    { t: 'essen', v: 'log', act: function () { openKey = tfirstMeal(); }, sel: 'label[for=ctime]', title: 'Die Uhrzeit', text: 'Oben stellst du die <b>Uhrzeit</b> ein, zu der du das Essen isst. Sie ist vorgegeben, du kannst sie ändern. Die Uhrzeit bestimmt, wo das Essen im Tagesverlauf und im Diagramm landet.' },
+    { t: 'essen', v: 'log', act: function () { openKey = tfirstMeal(); q = 'Hafer'; }, els: function () { return [tq('label[for=q]'), tq('#res')].filter(Boolean); }, title: 'Essen suchen', text: 'Tippe den Namen eines Lebensmittels in die Suche, zum Beispiel Haferflocken. Darunter erscheinen passende Treffer aus der eingebauten Liste und aus den <b>gemeinsamen Lebensmitteln</b> (alles, was Nutzer von Tankplan schon angelegt oder aus Open Food Facts übernommen haben, mit „geteilt“ markiert). Tippe einen Treffer an, gib die <b>Menge in Gramm</b> ein (oder tippe auf ½, 1 oder 2 Portionen) und bestätige mit <b>Hinzufügen</b>.' },
+    { t: 'essen', v: 'log', act: function () { openKey = tfirstMeal(); }, sel: '.dishbox', title: 'Restaurant und Fast Food', text: 'Unter der Suche findest du den Block <b>Restaurant, Imbiss und Fast Food</b>: Döner, Pizza, Burger und mehr. Größe, Soße und Beilage wählst du per Dropdown, die Nährwerte rechnet die App sofort aus.' },
+    { t: 'essen', v: 'log', act: function () { openKey = tfirstMeal(); }, sel: 'label[for=q]', title: 'Open Food Facts', text: 'Fehlt ein Produkt in der Liste? Gib mindestens <b>3 Buchstaben</b> ein. Dann erscheinen zusätzlich Treffer aus <b>Open Food Facts</b>, einer offenen Datenbank mit Supermarktprodukten aus Deutschland. Wähle einen Treffer und prüfe die Menge. Fehlen dort die Ballaststoffe, kannst du sie selbst ergänzen. Was du übernimmst, sehen danach auch andere Nutzer in ihrer Suche (abschaltbar im Profil unter „Gemeinsame Lebensmittel“). Gemüse und Obst erkennt Tankplan am Namen, die Zuordnung kannst du beim Lebensmittel unter „Zählt als“ ändern.' },
+    { t: 'essen', v: 'log', act: function () { openKey = tfirstMeal(); }, sel: '.barcode-card', card: true, title: 'Barcode-Scanner', text: 'Mit dem <b>Barcode-Scanner</b> liest du den Strichcode eines Produkts mit der Kamera. Tankplan holt die Nährwerte aus Open Food Facts. Der Browser fragt dich beim ersten Mal nach dem Zugriff auf die Kamera.' },
+    { t: 'essen', v: 'log', find: function () { return tq('[data-a=editrow]') || tq('.eat'); }, title: 'Mahlzeit bearbeiten', text: 'Sobald in einer Mahlzeit Essen steht, erscheint dort <b>Bearbeiten</b>. Dort änderst du nachträglich die <b>Menge in Gramm</b> jedes Lebensmittels, stellst oben die <b>Uhrzeit</b> der Mahlzeit ein, verschiebst sie in eine andere Mahlzeit und speicherst sie als eigene Mahlzeit, um sie später wieder zu nutzen.' },
+    { t: 'essen', v: 'log', find: function () { return tq('.eat .dots') || tq('.eat'); }, title: 'Mahlzeit aufteilen', text: 'Über die <b>drei Punkte</b> teilst du eine Mahlzeit auf mehrere Uhrzeiten auf, zum Beispiel einen Snack in zwei Hälften um 9:50 und 11:40 Uhr. Du legst das Verhältnis fest. Das geht auch für eine Mahlzeit, in der schon Essen steht: Dann verteilt Tankplan die Lebensmittel im gewählten Verhältnis auf die Zeiten.' },
+    { t: 'essen', v: 'log', sel: '[data-a=pmopen]', title: 'Mahlzeit planen', text: 'Mit <b>Mahlzeit planen</b> gibst du einer Mahlzeit feste Makros, zum Beispiel ein Restaurantbesuch am Abend. Die anderen Mahlzeiten des Tages passen sich automatisch an.' },
+    { t: 'essen', v: 'log', find: function () { return tq('.eat .exp') || tq('.eat'); }, title: 'Als Grafik teilen', text: 'Sobald eine Mahlzeit Essen enthält, erscheint oben links das <b>Teilen-Symbol</b>. Damit exportierst du die Mahlzeit als Grafik in verschiedenen Designs, auch mit rundem Foto-Ausschnitt für Instagram.' },
+
+    { t: 'plan', v: 'plan', sel: '#tabs [data-t=plan]', title: 'Weiter mit: Plan', text: 'Jetzt wechseln wir in den Reiter <b>Plan</b> (unten markiert). Hier kommt dein Training in die App.' },
+    { t: 'plan', v: 'plan', title: 'So kommt Training in die App', text: 'Tankplan ist <b>nicht mit TrainingPeaks oder ähnlichen Plattformen verbunden</b>. Geplantes Training trägst du hier selbst ein. Das geht auf zwei Wegen: mit <b>Einzelfeldern</b> oder mit dem <b>Textfeld</b>, in das du ganze Wochen auf einmal einfügen kannst. Schon absolviertes Training kann aus intervals.icu kommen (Profil, Abschnitt intervals.icu).' },
+    { t: 'plan', v: 'plan', act: function () { planMode = 'fields'; }, els: function () { return [tq('#planform .seg'), tq('label[for=pf-lv]')].filter(Boolean); }, title: 'Einzelfelder', text: 'Hier gibst du <b>Datum, Uhrzeit, Dauer</b> (Pflicht), Ø Watt, TSS, kJ, Sportart und Intensität ein. Trage die <b>Uhrzeit</b> immer mit ein, weil sich der Mahlzeitenplan danach richtet. Ohne Uhrzeit nimmt die App 17:00 an. Aus Ø Watt rechnet sie kJ und TSS aus.' },
+    { t: 'plan', v: 'plan', act: function () { planMode = 'fields'; }, sel: '[aria-label="Art der Eingabe"]', title: 'Einzelfelder oder Textfeld', text: 'Mit diesem Schalter wechselst du zwischen <b>Einzelfeldern</b> und <b>Textfeld</b>. Deine Wahl wird auf diesem Gerät gemerkt.' },
+    { t: 'plan', v: 'plan', act: function () { planMode = 'text'; }, sel: 'label[for=plantext]', title: 'Der Screenshot-Trick', text: 'Du musst nicht alles selbst tippen. Öffne deinen Trainingsplan im <b>Browser</b>, am besten am iPad oder Computer, wo du die ganze Woche siehst, und mach einen <b>Screenshot</b>. Füge ihn in eine KI-App ein (zum Beispiel ChatGPT oder Claude) und bitte sie, die Einheiten zusammenzufassen, mit <b>Dauer, kJ und TSS</b>, je nachdem, was im Plan steht. Das Ergebnis fügst du hier ins Textfeld ein.' },
+    { t: 'plan', v: 'plan', act: function () { planMode = 'text'; }, sel: '[data-a=plancopy]', title: 'Fertige Anweisung für die KI', text: 'Mit diesem Knopf kopierst du eine <b>fertige Anweisung</b> für die KI. Füge sie zusammen mit dem Screenshot in die KI-App ein. Steht im Screenshot keine Uhrzeit, fragt die KI dich danach.' },
+    { t: 'plan', v: 'plan', act: function () { planMode = 'text'; }, sel: 'label[for=plantext]', title: 'Das Zeilenformat', text: 'Jede Zeile ist eine Einheit: <b>Datum oder Wochentag, Uhrzeit, Dauer, Titel, TSS, kJ</b>, zum Beispiel <i>09.11.2026 17:30 90 min Rad Intervalle 75 TSS 650 kJ</i>. Tankplan trägt jede Einheit passend ein, du musst nicht alles einzeln tippen. <b>Watt</b> liest das Textfeld nicht. Hast du nur Watt, nimm die Einzelfelder.' },
+    { t: 'plan', v: 'plan', act: function () { planMode = 'text'; }, sel: '#planprev', title: 'Die Vorschau', text: 'Unter dem Feld zeigt die <b>Vorschau</b>, wie Tankplan jede Zeile versteht: Tag, Uhrzeit, Dauer und Verbrauch. Prüfe sie, bevor du auf <b>Hinzufügen</b> tippst, und ergänze fehlende Uhrzeiten direkt in der Zeile.' },
+    { t: 'plan', v: 'plan', find: function () { var c = tq('#plandone'); return c ? c.closest('label') : null; }, title: 'Schon trainiert?', text: 'Hast du eine Einheit schon gemacht, setze den Haken bei <b>Bereits absolviert</b>. Dann zählt sie sofort in deinem Verbrauch. Geplante Einheiten findest du später in Heute unter Training und markierst sie dort als absolviert.' },
+
+    { t: 'aus', v: 'aus', sel: '#tabs [data-t=aus]', title: 'Weiter mit: Auswertung', text: 'Jetzt wechseln wir in den Reiter <b>Auswertung</b> (unten markiert). Hier siehst du, wie sich alles über die Zeit entwickelt.' },
+    { t: 'aus', v: 'aus', sel: '[aria-label="Zeitraum"]', title: 'Zeitraum wählen', text: 'Oben wählst du den <b>Zeitraum</b>, von 7 Tagen bis zu einem Jahr. Alles darunter bezieht sich darauf.' },
+    { t: 'aus', v: 'aus', find: function () { return tq('.tiles') || tq('.card.empty'); }, title: 'Die Kacheln', text: 'Die Kacheln fassen den Zeitraum zusammen: an wie vielen Tagen du etwas eingetragen hast, deine <b>durchschnittlichen Carbs</b> im Vergleich zum Ziel, an wie vielen Tagen du das Carb-Ziel erreicht hast (ab 90 %) sowie Eiweiß, Fett und Kalorien im Schnitt.' },
+    { t: 'aus', v: 'aus', find: function () { return tcard('[data-a=metric]'); }, title: 'Verlauf pro Tag', text: 'Wähle oben, welche Werte (Carbs, Eiweiß, Fett, Kalorien …) im Diagramm erscheinen. Mit <b>% vom Ziel</b> entsprechen 100 % deinem Tagesziel, mit <b>Gramm</b> siehst du die Menge. Tippe auf einen Tag im Diagramm, dann erscheinen darunter die Werte dieses Tages. Die Tabelle darunter zeigt alle Tage.' },
+    { t: 'aus', v: 'aus', sel: '#wcard', card: true, title: 'Körpergewicht', text: 'Hier trägst du dein <b>Körpergewicht</b> ein: Datum wählen, Gewicht in kg eingeben und speichern. Am besten wiegst du dich morgens nach dem Aufstehen, jeden Tag zur gleichen Zeit. Sobald Werte da sind, siehst du den letzten Wert, die Veränderung und den Durchschnitt im gewählten Zeitraum.' },
+    { t: 'aus', v: 'aus', sel: '[data-a=xshare]', card: true, title: 'Export für KI-Analyse', text: 'Wähle einen Zeitraum und tippe auf <b>Text kopieren</b> oder <b>Datei teilen</b>. Füge den Export in eine KI ein. Sie sieht Training, jede Mahlzeit mit Uhrzeit und Nährwerten und <b>deine Kommentare zu den Tagen</b> und kann dir Rückmeldung geben, zum Beispiel ob du vor dem Training genug gegessen hast.' },
+    { t: 'aus', v: 'aus', sel: '[data-a=csv]', title: 'Tabelle als CSV', text: 'Mit <b>Tabelle als CSV teilen</b> exportierst du deine Daten als Tabelle, zum Beispiel für Excel.' },
+
+    { t: 'ende', v: 'profil', sel: '#tourcard', card: true, title: 'Fertig', text: 'Das Tutorial findest du jederzeit hier im Profil ganz oben: <b>komplett oder Thema für Thema</b>. Viel Erfolg mit Tankplan!', full: true }
+  ];
+  function tourVal(x) { return typeof x === 'function' ? x() : x; }
+  function tourCardHtml() {
+    return '<section class="card" id="tourcard"><div class="eyebrow" style="margin-bottom:6px">Tutorial und Hilfe</div><p class="note" style="margin:0 0 10px">Eine Einführung in alle Funktionen, etwa 5 Minuten. Du kannst auch einzelne Themen noch einmal ansehen.</p>' +
+      '<button type="button" class="btn full" data-a="tourstart">Komplettes Tutorial starten</button><div class="eyebrow" style="margin:14px 0 6px">Einzelne Themen</div><div class="tour-topics">' +
+      TOPICS.map(function (x) { return '<button type="button" data-a="tourtopic" data-t="' + x[0] + '">' + esc(x[1]) + '<span aria-hidden="true">›</span></button>'; }).join('') + '</div></section>';
+  }
+  function tourStart(topic, first) {
+    if (tour) tourClose(false, true);
+    var list = TSTEPS.filter(function (x) { return topic ? x.t === topic : true; });
+    if (!list.length) return;
+    tour = { list: list, i: 0, topic: topic, first: !!first, back: first ? 'heute' : view, els: [],
+      snap: { cur: cur, planMode: planMode, openKey: openKey, q: q, sel: sel, dishOpen: dishOpen } };
+    tourSet('1');
+    document.documentElement.classList.add('tour-on');
+    document.addEventListener('keydown', tourKey);
+    window.addEventListener('scroll', tourPos, { passive: true });
+    window.addEventListener('resize', tourPos);
+    tourShow(0);
+  }
+  function tourKey(e) { if (e.key === 'Escape' && tour) tourClose(); }
+  function tourShow(i) {
+    var st = tour.list[i]; tour.i = i;
+    cur = T.today(); openKey = ''; q = ''; sel = null; planMode = tour.snap.planMode;
+    if (st.v) view = st.v;
+    if (st.act) st.act();
+    render(); window.scrollTo(0, 0);
+    tourPaint();
+    setTimeout(function () { if (tour) tourHl(true); }, 90);
+  }
+  function tourPaint() {
+    var st = tour.list[tour.i], n = tour.list.length, last = tour.i === n - 1, lbl = '', pos = 0, tot = 0;
+    TOPICS.forEach(function (x) { if (x[0] === st.t) lbl = x[1]; });
+    tour.list.forEach(function (x, k) { if (x.t === st.t) { tot++; if (k <= tour.i) pos++; } });
+    var el = document.getElementById('tour');
+    if (!el) { el = document.createElement('div'); el.id = 'tour'; el.className = 'tour'; document.body.appendChild(el); }
+    el.innerHTML = '<div class="tour-card" role="dialog" aria-labelledby="tour-t"><div class="tour-top"><span class="tour-tp">' + esc(lbl || 'Tutorial') + ' · ' + pos + ' von ' + tot + '</span><button type="button" class="x" data-tu="close" aria-label="Tutorial schließen">×</button></div>' +
+      '<div class="tour-bar"><i style="width:' + Math.round((tour.i + 1) / n * 100) + '%"></i></div>' +
+      '<b id="tour-t">' + esc(tourVal(st.title)) + '</b><p>' + tourVal(st.text) + '</p>' +
+      '<div class="tour-btns"><button type="button" class="btn ghost sm" data-tu="back"' + (tour.i === 0 ? ' disabled' : '') + '>Zurück</button><button type="button" class="btn sm" data-tu="next">' + (last ? 'Fertig' : 'Weiter') + '</button></div>' +
+      (tour.first && tour.i === 0 ? '<button type="button" class="tour-skip" data-tu="close">Tutorial überspringen</button>' : '') + '</div>';
+  }
+  function tourFind() {
+    var st = tour.list[tour.i], out = [], e = null;
+    if (st.els) { var a = st.els(); if (a) out = a.filter(Boolean); }
+    else if (st.find) { e = st.find(); if (e) out = [e]; }
+    else { var sl = tourVal(st.sel); if (sl) { e = tq(sl); if (e && st.card) e = e.closest('.card') || e; if (e) out = [e]; } }
+    return out;
+  }
+  function tourHl(scroll) {
+    var old = document.querySelectorAll('.tour-hl'); for (var k = 0; k < old.length; k++) old[k].classList.remove('tour-hl');
+    if (!tour) return;
+    tour.els = tourFind();
+    tour.els.forEach(function (x) { x.classList.add('tour-hl'); });
+    tourPos();
+    if (scroll && tour.els.length) { var r = tourRect(), top = window.scrollY + r.top - 100; try { window.scrollTo({ top: Math.max(0, top), behavior: 'smooth' }); } catch (e) { window.scrollTo(0, Math.max(0, top)); } }
+  }
+  function tourRect() {
+    var t = 1e9, l = 1e9, b = -1e9, r = -1e9;
+    tour.els.forEach(function (x) { var c = x.getBoundingClientRect(); t = Math.min(t, c.top); l = Math.min(l, c.left); b = Math.max(b, c.bottom); r = Math.max(r, c.right); });
+    return { top: t, left: l, bottom: b, right: r };
+  }
+  var tourRaf = 0;
+  function tourPos() {
+    if (tourRaf) return;
+    tourRaf = requestAnimationFrame(function () {
+      tourRaf = 0;
+      var sp = document.getElementById('tour-spot');
+      if (!tour || !tour.els || !tour.els.length) { if (sp) sp.style.display = 'none'; return; }
+      if (tour.els.some(function (x) { return !document.body.contains(x); })) { tour.els = tourFind(); if (!tour.els.length) { if (sp) sp.style.display = 'none'; return; } }
+      if (!sp) { sp = document.createElement('div'); sp.id = 'tour-spot'; document.body.appendChild(sp); }
+      var r = tourRect(), pad = 6;
+      sp.style.display = 'block';
+      sp.style.left = (r.left - pad) + 'px'; sp.style.top = (r.top - pad) + 'px';
+      sp.style.width = (r.right - r.left + 2 * pad) + 'px'; sp.style.height = (r.bottom - r.top + 2 * pad) + 'px';
+    });
+  }
+  function tourClose(escOnly, silent) {
+    if (!tour) return;
+    var back = tour.back, snap = tour.snap; tour = null;
+    var el = document.getElementById('tour'); if (el) el.parentNode.removeChild(el);
+    var sp = document.getElementById('tour-spot'); if (sp) sp.parentNode.removeChild(sp);
+    document.documentElement.classList.remove('tour-on'); document.removeEventListener('keydown', tourKey);
+    window.removeEventListener('scroll', tourPos); window.removeEventListener('resize', tourPos);
+    var old = document.querySelectorAll('.tour-hl'); for (var k = 0; k < old.length; k++) old[k].classList.remove('tour-hl');
+    cur = snap.cur; planMode = snap.planMode; openKey = ''; q = ''; sel = null;
+    if (silent) return;
+    view = back; render(); window.scrollTo(0, 0);
+  }
+  document.addEventListener('click', function (e) {
+    var b = e.target.closest && e.target.closest('[data-tu]'); if (!b || !tour) return;
+    var a = b.dataset.tu;
+    if (a === 'close') { tourClose(); return; }
+    if (a === 'back') { if (tour.i > 0) tourShow(tour.i - 1); return; }
+    if (a === 'next') { if (tour.i >= tour.list.length - 1) tourClose(); else tourShow(tour.i + 1); }
+  });
+
   /* ---------- Ereignisse ---------- */
   function fail(e) { flash(e && e.message ? e.message : String(e)); }
   document.addEventListener('click', function (e) {
     var b = e.target.closest('[data-a]'); if (!b) return;
     var a = b.dataset.a, d = b.dataset;
+    if (a === 'plancopy') {
+      if (navigator.clipboard) navigator.clipboard.writeText(PLAN_PROMPT).then(function () { flash('Anweisung kopiert. Füge sie in die KI-App ein und hänge den Screenshot an.'); }).catch(function () { planPromptShow = true; render(); });
+      else { planPromptShow = true; render(); }
+      return;
+    }
+    if (a === 'tourstart') { tourStart('', false); return; }
+    if (a === 'tourtopic') { tourStart(d.t, false); return; }
     if (a === 'rlcopy') {
       var rp = T.rulesPrompt(S.profile); rlPrompt = '';
       if (navigator.clipboard) navigator.clipboard.writeText(rp).then(function () { flash('Anleitung kopiert. Jetzt in die KI einfügen und deinen Wunsch dazuschreiben.'); }).catch(function () { rlPrompt = rp; render(); flash('Kopieren nicht möglich. Text unten markieren und kopieren.'); });
@@ -1763,7 +2106,17 @@
       q = ''; save(); render(); flash('„' + st.title + '“ zu ' + T.slotLabel(ctx.kind, ctx.inst) + ' hinzugefügt.'); return;
     }
     if (a === 'delset') { S.profile.sets = S.profile.sets.filter(function (x) { return x.id !== d.id; }); S.profileU = Date.now(); save(); render(); return; }
-    if (a === 'resetmacros') { delete S.profile.macroPct; S.profileU = Date.now(); save(); render(); return; }
+    if (a === 'resetmacros') { delete S.profile.macroPct; delete S.profile.macroGkg; delete S.profile.macroMode; S.profileU = Date.now(); save(); render(); return; }
+    if (a === 'macromode') {
+      var Pm = S.profile, gActive = Pm.macroMode === 'gkg';
+      if ((d.k === 'gkg') === gActive) return;
+      var tn = T.target(Pm, [], [], (Pm.lvls || {})[T.today()]), wm = Pm.w || 70, L = T.GKG_LIM;
+      function cl(x, lo, hi) { return Math.max(lo, Math.min(hi, x)); }
+      if (d.k === 'gkg') { Pm.macroGkg = { p: cl(Math.round(tn.p / wm * 10) / 10, L.p[0], L.p[1]), f: cl(Math.round(tn.f / wm * 10) / 10, L.f[0], L.f[1]) }; Pm.macroMode = 'gkg'; }
+      else { var pp = cl(Math.round(400 * tn.p / tn.kcal), 5, 45), ff = cl(Math.round(900 * tn.f / tn.kcal), 10, 55); if (pp + ff > 85) ff = 85 - pp; Pm.macroPct = { p: pp, f: ff }; Pm.macroMode = 'pct'; }
+      S.profileU = Date.now(); save(); render(); return;
+    }
+    if (a === 'shpull') { flash('Lade gemeinsame Lebensmittel …'); pullShared(true).then(function (n) { flash(SH.err ? 'Nicht möglich: ' + SH.err : n ? n + ' neue Lebensmittel geladen.' : 'Schon auf dem neuesten Stand.'); }); return; }
     if (a === 'offsearch') {
       var term = q.trim(); if (term.length < 3) return;
       var box = function () { var rs = document.getElementById('res'); if (rs) rs.innerHTML = resultsHtml(); };
@@ -1904,7 +2257,7 @@
       if (!mail || pw.length < 8) { flash('Bitte E-Mail und ein Passwort mit mindestens 8 Zeichen eingeben.'); return; }
       var p = a === 'login' ? SB.auth('token?grant_type=password', { email: mail, password: pw }) : SB.auth('signup', { email: mail, password: pw });
       p.then(function (j) {
-        if (SB.setSession(j)) { flash('Angemeldet.'); S.last = 0; return syncNow().then(render); }
+        if (SB.setSession(j)) { flash('Angemeldet.'); S.last = 0; pullShared(true); return syncNow().then(render); }
         flash('Registriert. Bitte bestätige zuerst die E-Mail und melde dich dann an.');
       }).catch(fail);
       return;
@@ -1931,6 +2284,7 @@
   document.addEventListener('input', function (e) {
     var id = e.target.id;
     if (id === 'rl-in') { rlText = e.target.value; }
+    else if (id === 'dn') { noteSet(cur, e.target.value); }
     else if (id === 'q') { q = e.target.value; document.getElementById('res').innerHTML = resultsHtml(); }
     else if (id === 'g') { selG = +e.target.value || 0; var sp = document.getElementById('selprev'); if (sp) sp.textContent = selPreview(); }
     else if (id === 'sel-fi') { var cf = S.custom.filter(function (x) { return sel && x.id === sel.id; })[0]; if (cf) { cf.fi = Math.max(0, +e.target.value || 0); cf.u = Date.now(); persist(); var sp2 = document.getElementById('selprev'); if (sp2) sp2.textContent = selPreview(); } }
@@ -2012,13 +2366,25 @@
       S.meals.forEach(function (m) { if (m.name === cf2.n && !m.fi && cf2.fi > 0) { m.fi = cf2.fi * m.g / 100; m.u = Date.now(); fixN++; } });
       save(); flash(fixN ? 'Ballaststoffe gespeichert, bei ' + fixN + ' bereits eingetragenen Mahlzeiten nachgetragen.' : 'Ballaststoffe gespeichert.'); return;
     }
+    if (id === 'sel-gr') {
+      var cg = S.custom.filter(function (x) { return sel && x.id === sel.id; })[0]; if (!cg) return;
+      cg.gr = v === 'G' || v === 'O' ? v : ''; cg.u = Date.now(); selCook = false; var fixG = 0;
+      S.meals.forEach(function (m) { if (m.name === cg.n && (m.grp || '') !== cg.gr) { m.grp = cg.gr; if (!cg.gr) delete m.cook; m.u = Date.now(); fixG++; } });
+      save(); render(); flash('Zählt jetzt als ' + (cg.gr === 'G' ? 'Gemüse' : cg.gr === 'O' ? 'Obst' : 'Sonstiges') + (fixG ? ', bei ' + fixG + ' bereits eingetragenen Mahlzeiten angepasst.' : '.')); return;
+    }
     if (id === 'i-id') { S.cfg.iid = v; persist(); return; }
     if (id === 'i-key') { S.cfg.ikey = v; persist(); return; }
     if (MT_IDS[id]) { if (!P.mt) P.mt = {}; if (v) P.mt[MT_IDS[id]] = v; else delete P.mt[MT_IDS[id]]; S.profileU = Date.now(); save(); render(); return; }
+    if (id === 'sh-on') { S.cfg.shareFoods = el.checked; if (el.checked) { delete S.cfg.shLast; S.cfg.shErrT = 0; } save(); render(); return; }
+    if (id.indexOf('p-gk-') === 0) {
+      var gv = Number(String(document.getElementById('p-gk-p').value).replace(',', '.')), gf = Number(String(document.getElementById('p-gk-f').value).replace(',', '.')), GL = T.GKG_LIM;
+      if (!(gv >= GL.p[0] && gv <= GL.p[1] && gf >= GL.f[0] && gf <= GL.f[1])) { flash('Eiweiß ' + de(GL.p[0], 1) + ' bis ' + de(GL.p[1], 1) + ' g pro kg, Fett ' + de(GL.f[0], 1) + ' bis ' + de(GL.f[1], 1) + ' g pro kg.'); render(); return; }
+      P.macroGkg = { p: Math.round(gv * 10) / 10, f: Math.round(gf * 10) / 10 }; P.macroMode = 'gkg'; S.profileU = Date.now(); save(); render(); return;
+    }
     if (id.indexOf('p-pct-') === 0) {
       var pv = Number(document.getElementById('p-pct-p').value), fv2 = Number(document.getElementById('p-pct-f').value);
       if (!(pv >= 5 && pv <= 45 && fv2 >= 10 && fv2 <= 55 && pv + fv2 <= 85)) { flash('Eiweiß 5 bis 45 %, Fett 10 bis 55 %, zusammen höchstens 85 %.'); render(); return; }
-      P.macroPct = { p: pv, f: fv2 }; S.profileU = Date.now(); save(); render(); return;
+      P.macroPct = { p: pv, f: fv2 }; P.macroMode = 'pct'; S.profileU = Date.now(); save(); render(); return;
     }
     if (id === 'p-ftp') { var fv = Number(v); if (v === '') delete P.ftp; else if (fv >= 50 && fv <= 600) P.ftp = Math.round(fv); else { flash('FTP zwischen 50 und 600 Watt eintragen.'); render(); return; } S.profileU = Date.now(); save(); render(); return; }
     if (/^p-z[0-5]$/.test(id)) {
@@ -2062,6 +2428,7 @@
       var f = { id: uid(), n: document.getElementById('c-n').value.trim(), k: +document.getElementById('c-k').value || 0, c: +document.getElementById('c-c').value || 0,
         p: +document.getElementById('c-p').value || 0, f: +document.getElementById('c-f').value || 0, fi: +document.getElementById('c-fi').value || 0, gr: document.getElementById('c-g').value, co: '', v: '', pn: 'Portion', pg: 100, u: Date.now() };
       if (!f.n) return;
+      if (f.gr === 'auto') f.gr = T.guessGroup(f.n);
       useFood(f);
     }
   });
@@ -2072,6 +2439,7 @@
     var now = T.today();
     if (now !== lastToday) { if (cur === lastToday) cur = now; lastToday = now; ctx = null; render(); }
     maybeAuto();
+    pullShared().then(function (n) { var rs = document.getElementById('res'); if (n && rs) rs.innerHTML = resultsHtml(); });
   });
   function maybeAuto() {
     if (S.cfg.ikey && Date.now() - (S.cfg.ilast || 0) > 15 * 60 * 1000 && navigator.onLine) isyncNow(false);
@@ -2082,4 +2450,7 @@
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () {});
   render();
   maybeAuto();
+  if (TOUR_AUTO) setTimeout(function () { tourStart('', true); }, 500);
+  pullShared().then(function (n) { var rs = document.getElementById('res'); if (n && rs) rs.innerHTML = resultsHtml(); });
+  if (S.cfg.grpN) { var gN = S.cfg.grpN; delete S.cfg.grpN; persist(); flash('Gemüse und Obst bei ' + gN + ' vorhandenen Einträgen erkannt (zum Beispiel TK-Spinat).'); }
 })();

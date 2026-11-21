@@ -47,6 +47,21 @@
     out.sort(function (a, b) { return a.s - b.s; });
     return out.slice(0, limit || 30).map(function (x) { return x.f; });
   }
+  /* v38: Gemüse oder Obst erkennen, wenn ein Lebensmittel keine Gruppe hat (Open Food Facts, selbst angelegt).
+     Rückgabe 'G', 'O' oder ''. Fertiggerichte, Soßen, Säfte, Joghurt, Riegel usw. zählen nicht. */
+  var G_EXCL = /(sosse|sauce|suppe|eintopf|bruhe|fond|saft|smoothie|nektar|schorle|limo|brause|joghurt|quark|skyr|kefir|pudding|dessert|\beis\b|eiscreme|kuchen|torte|riegel|muesli|musli|cornflakes|flakes|marmelade|konfituere|konfiture|gelee|sirup|bonbon|gummi|fruchtgummi|schnitte|chips|snack|cracker|keks|brot|brotchen|aufstrich|dip\b|dressing|ketchup|pesto|mayo|pizza|pasta|nudel|spaghetti|lasagne|ravioli|tortellini|tortelloni|maultasche|strudel|auflauf|risotto|curry|burger|bratling|nuggets|schnitzel|frikadelle|bulette|knodel|kloss|puffer|rosti|pommes|croquette|kroketten|wrap|sandwich|toast|fertiggericht|gericht|bowl|kartoffelsalat|nudelsalat|wurst|fleisch|hahnchen|huhn|thunfisch|lachs|hering|garnele|krabbe|\bei(er)?\b|kase|tee\b|kaffee|wein|bier|likor|protein|pulver|zucker|trocken|getrocknet|rost|paniert|gebacken|frittiert|in ol|eingelegt in)/;
+  var G_VEG = /(spinat|brokkoli|broccoli|blumenkohl|romanesco|karotte|mohre|moehre|gelbe rube|paprika|zucchini|gurke|tomate|\bsalat|rucola|feldsalat|eisberg|\bkohl(?!enhydrat)|wirsing|rosenkohl|grunkohl|rotkohl|weisskohl|kohlrabi|sauerkraut|erbse|zuckerschote|bohne|edamame|gemusemais|pilz|champignon|pfifferling|lauch|porree|zwiebel|kurbis|aubergine|fenchel|spargel|rote bete|rote rube|sellerie|radieschen|rettich|mangold|artischocke|gemuse|ratatouille|chicoree|okra|pak choi|suppengrun|zwiebel|knollensellerie|pastinake|steckruebe|kohlsprossen)/;
+  var G_FRUIT = /(apfel|banane|birne|erdbeere|himbeere|heidelbeere|blaubeere|brombeere|johannisbeere|stachelbeere|kirsche|pflaume|zwetsch|pfirsich|nektarine|aprikose|mango|ananas|kiwi|melone|traube|orange|mandarine|clementine|grapefruit|pomelo|papaya|granatapfel|feige|litschi|physalis|passionsfrucht|kaki|cranberr|rhabarber|\bobst|fruchte|beeren)/;
+  function guessGroup(name, cats) {
+    var n = norm(name || ''), c = Array.isArray(cats) ? cats.join(',') : String(cats || '');
+    if (/en:(sauces|soups|meals|prepared-meals|beverages|snacks|dressings|condiments|desserts|jams|fruit-juices|juices-and-nectars|pizzas|sandwiches|salted-snacks|chips|dairies|meats|fishes|breads|cereals-and-potatoes|biscuits|chocolates|candies|spreads)/.test(c)) return '';
+    if (G_EXCL.test(n)) return '';
+    if (/en:(vegetables|fresh-vegetables|frozen-vegetables|canned-vegetables|leaf-vegetables|root-vegetables|mushrooms|vegetables-based-foods)\b/.test(c) && !/en:(fruits|frozen-fruits|fresh-fruits)\b/.test(c)) return 'G';
+    if (/en:(fruits|fresh-fruits|frozen-fruits|canned-fruits|berries|fruits-and-vegetables-based-foods)\b/.test(c) && !/en:vegetables\b/.test(c)) return 'O';
+    if (G_VEG.test(n)) return 'G';
+    if (G_FRUIT.test(n)) return 'O';
+    return '';
+  }
   function mealFrom(food, g, day, tm, slot) {
     var x = g / 100;
     return {
@@ -230,8 +245,17 @@
 
   function macroPct(p) {
     var m = p && p.macroPct;
+    if (p && p.macroMode === 'gkg') return null;
     if (!m || !(+m.p >= 5 && +m.p <= 45 && +m.f >= 10 && +m.f <= 55 && +m.p + +m.f <= 85)) return null;
     return { p: +m.p, f: +m.f, c: 100 - m.p - m.f };
+  }
+  /* v38: Eiweiß und Fett in g pro kg Körpergewicht (Modus 'gkg'), Carbs ergeben sich aus dem Kalorienziel */
+  var GKG_LIM = { p: [0.8, 3.5], f: [0.3, 2.5] };
+  function macroGkg(p) {
+    var m = p && p.macroGkg;
+    if (!p || p.macroMode !== 'gkg' || !m) return null;
+    if (!(+m.p >= GKG_LIM.p[0] && +m.p <= GKG_LIM.p[1] && +m.f >= GKG_LIM.f[0] && +m.f <= GKG_LIM.f[1])) return null;
+    return { p: +m.p, f: +m.f };
   }
   function target(p, sess, nextSess, lvl) {
     var info = sess.map(function (s) { return sessInfo(s, p); });
@@ -248,7 +272,12 @@
     var pal = PAL[lvl] || PAL[3];
     var energyFactor = p.goal === 'lose' ? 0.85 : p.goal === 'gain' ? 1.1 : 1;
     var kcal = (bmr(p) * pal + trainKcal) * energyFactor;
-    var mp = macroPct(p);
+    var mp = macroPct(p), mg = macroGkg(p);
+    if (mg && w) {
+      var gp = mg.p * w, gf = mg.f * w, kg0 = Math.max(1200, r0(kcal, 0), 4 * gp + 9 * gf), gc = Math.max(0, (kg0 - 4 * gp - 9 * gf) / 4);
+      var kg1 = 4 * gc + 4 * gp + 9 * gf, pcP = r0(400 * gp / kg1), pcF = r0(900 * gf / kg1);
+      return { lvl: lvl || 3, pal: pal, base: r0(bmr(p) * pal), info: info, gkg: r0(gc / w * 10) / 10, dayType: dayType, note: note, kcal: r0(kg1), c: r0(gc), p: r0(gp), f: r0(gf), trainKcal: r0(trainKcal), trainCarbs: trainCarbs, load: load, restMacros: null, trainExtra: null, pct: { p: pcP, f: pcF, c: 100 - pcP - pcF }, gk: mg };
+    }
     if (mp) {
       var kc = Math.max(1200, r0(kcal)), fg = kc * mp.f / 100 / 9, pg = kc * mp.p / 100 / 4, cg = (kc - 9 * fg - 4 * pg) / 4;
       return { lvl: lvl || 3, pal: pal, base: r0(bmr(p) * pal), info: info, gkg: w ? r0(cg / w * 10) / 10 : gkg, dayType: dayType, note: note, kcal: kc, c: r0(cg), p: r0(pg), f: r0(fg), trainKcal: r0(trainKcal), trainCarbs: trainCarbs, load: load, restMacros: null, trainExtra: null, pct: mp };
@@ -917,8 +946,26 @@
     return { slots: res, extra: extra, more: moreList, keyOf: keyOf };
   }
 
-  function relLabel(tm, sess) {
+  /* v37: Zu welcher Einheit gehört eine Mahlzeit? Alles im Feld „Beim Training“ gehört immer zu einer Einheit (die nächste), egal welche Uhrzeit dasteht.
+     Sonst zählt nur, was zeitlich innerhalb der Einheit liegt. Rückgabe: Index in sess oder -1. */
+  function sessOfMeal(sess, m) {
+    var mm = tmin(m.t), isD = slotKind(m.slot) === 'during', best = -1, bd = 1e9;
+    sess.forEach(function (s, i) {
+      var st = tmin(s.tm); if (st === null) return;
+      var en = st + s.min;
+      if (mm !== null && mm > st && mm < en) { best = i; bd = -1; return; }
+      if (!isD || bd < 0) return;
+      var d = mm === null ? 0 : (mm <= st ? st - mm : mm - en);
+      if (d < bd) { bd = d; best = i; }
+    });
+    return best;
+  }
+  function relLabel(tm, sess, slot) {
     var m = tmin(tm);
+    if (slotKind(slot) === 'during') {
+      var oi = sessOfMeal(sess, { t: tm, slot: slot });
+      if (oi >= 0) { var os = sess[oi], o0 = tmin(os.tm); return 'während ' + os.type + ', über die ganze Einheit ' + tfmt(o0) + ' bis ' + tfmt(o0 + os.min) + ' Uhr'; }
+    }
     if (m === null) return '';
     var best = null;
     sess.forEach(function (s) {
@@ -942,7 +989,7 @@
         var x = row.t.info[i], st = tmin(s.tm), en = st + s.min, pre = 0, post = 0;
         row.meals.forEach(function (m) {
           var mm = tmin(m.t);
-          if (mm === null) return;
+          if (mm === null || slotKind(m.slot) === 'during') return;
           if (mm >= st - 240 && mm <= st - 30) pre += m.c;
           if (mm >= en - 10 && mm <= en + 120) post += m.c;
         });
@@ -1148,7 +1195,8 @@
     });
     else row.meals.forEach(function (x) {
       var tm = tmin(x.t), m = { at: tm, c: +x.c || 0, p: +x.p || 0, f: +x.f || 0, fi: +x.fi || 0 };
-      var w = sessFor(row, tm, slotKind(x.slot) === 'during');
+      var oi = sessOfMeal(row.sess, x), w = null;
+      if (oi >= 0) { var q0 = tmin(row.sess[oi].tm); w = { st: q0, en: q0 + row.sess[oi].min }; }
       if (w) meals = meals.concat(spread(m, w)); else meals.push(m);
     });
     (row.pm || []).forEach(function (x) {
@@ -1321,10 +1369,11 @@
       var en = s0 + s.min, started = done || s0 <= nowMin, ended = done || en <= nowMin, windowOver = done || en + 120 <= nowMin;
       var pre = 0, dur = 0, post = 0, postP = 0, firstAfter = null;
       row.meals.forEach(function (m) {
-        var mm = tmin(m.t);
+        var mm = tmin(m.t), own = sessOfMeal(row.sess, m);
+        if (own === i) { dur += m.c; return; }
+        if (own >= 0 && slotKind(m.slot) === 'during') return;
         if (mm === null) return;
         if (mm >= s0 - 240 && mm <= s0 - 30) pre += m.c;
-        if (mm > s0 && mm < en) dur += m.c;
         if (mm >= en - 10 && mm <= en + 120) { post += m.c; postP += m.p; }
         if (mm >= en - 10 && (firstAfter === null || mm < firstAfter)) firstAfter = mm;
       });
@@ -1619,10 +1668,18 @@
     '- Die Zuckerkurve ist ein Modell und kein Messwert. Nutze sie höchstens als grobe Orientierung.',
     '- Körpergewicht: Tageswerte schwanken durch Wasser, Verdauung und Glykogen leicht um 0,5 bis 1,5 kg. Aussagekräftig sind Trends über mehrere Tage. Fehlen Gewichtswerte, nicht raten.',
     '- Gemüse und Obst mit dem Zusatz „(gegart)“ wurden gekocht, gedünstet oder gebraten gegessen, alle anderen roh. Die Nährwerte sind die Angaben der Datenbank (je 100 g) und wurden dafür nicht umgerechnet. Berücksichtige bei Verträglichkeit und Timing rund ums Training, dass gegartes Gemüse meist leichter verdaulich ist als rohes.',
+    '- Kommentare des Sportlers (Abschnitt „Kommentare“ und in den Tagesdetails) erklären oft Auffälligkeiten, zum Beispiel Schlaf, Krankheit, Wettkampf, Stress oder Besonderheiten beim Essen. Beziehe sie in deine Analyse ein, behandle sie aber als Selbstauskunft.',
     '- Tage ohne Einträge sind vermutlich nicht dokumentiert und keine Fastentage. Frage nach, wenn dir Informationen fehlen.',
     '- Keine Diagnosen und keine medizinischen Aussagen. Bei gesundheitlichen Fragen verweise auf Ärztin oder Arzt.',
     '- Antworte auf Deutsch, klar gegliedert, und belege Aussagen mit konkreten Tagen und Zahlen aus den Daten.'
   ].join('\n');
+  /* Tageskommentare (v35): profile.notes = { 'YYYY-MM-DD': 'Text' } */
+  function noteOf(p, day) { var n = p && p.notes && p.notes[day]; return typeof n === 'string' ? n.trim() : ''; }
+  function notesInRange(p, from, to) {
+    var o = (p && p.notes) || {}, out = [];
+    Object.keys(o).forEach(function (d) { if (d >= from && d <= to && noteOf(p, d)) out.push({ day: d, text: noteOf(p, d) }); });
+    return out.sort(function (a, b) { return a.day < b.day ? 1 : -1; });
+  }
   function mdCell(v) { return String(v == null ? '' : v).replace(/\|/g, '/').replace(/\n/g, ' '); }
   function exportMd(model, from, to) {
     var rows = analyze(model, from, to), p = model.profile, L = [], tdy = today(), ws = wSorted(model.weights, from, to);
@@ -1645,7 +1702,8 @@
     ln('- Ziel: ' + ({ lose: 'Abnehmen (Kalorienziel ca. 15 % unter Bedarf)', keep: 'Gewicht halten', gain: 'Aufbauen (ca. 10 % über Bedarf)' }[p.goal] || p.goal));
     ln('- FTP: ' + (p.ftp ? p.ftp + ' W' : 'nicht angegeben') + '; Zonen in % der FTP (Obergrenzen): ' + ZONE_NAMES.map(function (nm, i) { return nm + ' bis ' + zs[i] + ' %' + (p.ftp ? ' (' + r0(zs[i] * p.ftp / 100) + ' W)' : ''); }).join('; '));
     var mp0 = macroPct(p);
-    ln('- Gewählte Makroverteilung: ' + (mp0 ? mp0.c + ' % Carbs, ' + mp0.p + ' % Eiweiß, ' + mp0.f + ' % Fett der Kalorien' : 'automatisch (g/kg nach Trainingslast)'));
+    var mg0 = macroGkg(p);
+    ln('- Gewählte Makroverteilung: ' + (mg0 ? 'Eiweiß ' + de(mg0.p, 1) + ' g pro kg und Fett ' + de(mg0.f, 1) + ' g pro kg Körpergewicht, die Carbs ergeben sich aus dem Kalorienziel' : mp0 ? mp0.c + ' % Carbs, ' + mp0.p + ' % Eiweiß, ' + mp0.f + ' % Fett der Kalorien' : 'automatisch (g/kg nach Trainingslast)'));
     var mt = Object.assign({}, DEF_MT, p.mt || {});
     ln('- Übliche Essenszeiten: Frühstück ' + mt.b + ', Mittagessen ' + mt.l + ', Abendessen ' + mt.d + ', Snack ' + mt.s);
     if (mt.nf && mt.nt) ln('- Essenspause (keine Mahlzeit möglich): ' + mt.nf + ' bis ' + mt.nt + (mt.nw === '1' ? ', nur Montag bis Freitag' : ''));
@@ -1686,13 +1744,22 @@
       var allw = wSorted(model.weights);
       ws.forEach(function (w) { ln('| ' + w.day + ' | ' + de(w.kg, 1) + ' | ' + de(wTrendAt(allw, w.day), 1) + ' |'); });
     }
+    var nts = notesInRange(p, from, to).reverse();
+    if (nts.length) {
+      ln();
+      ln('## Kommentare des Sportlers');
+      ln();
+      nts.forEach(function (x) { ln('- ' + x.day + ' (' + dayLabel(x.day) + '): ' + x.text.replace(/\s*\n+\s*/g, ' / ')); });
+    }
     ln();
     ln('## Details pro Tag');
     rows.forEach(function (r) {
       ln();
       ln('### ' + r.day + ' (' + dayLabel(r.day) + ')' + (r.day === tdy ? ' – heute, noch nicht abgeschlossen' : ''));
       ln();
-      if (!r.n && !r.sess.length) { ln('Keine Einträge für diesen Tag.'); return; }
+      var dnote = noteOf(p, r.day);
+      if (!r.n && !r.sess.length) { ln('Keine Einträge für diesen Tag.'); if (dnote) ln('- Kommentar des Sportlers: ' + dnote.replace(/\s*\n+\s*/g, ' / ')); return; }
+      if (dnote) ln('- Kommentar des Sportlers: ' + dnote.replace(/\s*\n+\s*/g, ' / '));
       ln('- Alltagsaktivität: ' + r.t.lvl + ' von 5 (' + LVL_NAME[r.t.lvl] + ')');
       ln('- Tagestyp: ' + r.t.dayType + '. Tagesziel: ' + r.t.kcal + ' kcal, ' + r.t.c + ' g Carbs (' + r.t.gkg + ' g/kg), ' + r.t.p + ' g Eiweiß, ' + r.t.f + ' g Fett');
       ln('- Gegessen: ' + r0(r.st.k) + ' kcal, ' + r0(r.st.c) + ' g Carbs, ' + r0(r.st.p) + ' g Eiweiß, ' + r0(r.st.f) + ' g Fett, ' + r0(r.st.fi) + ' g Ballaststoffe, Gemüse ' + r0(r.st.veg) + ' g, Obst ' + r0(r.st.fruit) + ' g' + (r.st.vegCook > 0 || r.st.fruitCook > 0 ? ' (davon gegart: Gemüse ' + r0(r.st.vegCook) + ' g, Obst ' + r0(r.st.fruitCook) + ' g)' : ''));
@@ -1708,6 +1775,9 @@
         var inf = r.t.info[i], en = tmin(x.tm) === null ? '' : ' bis ' + tfmt(tmin(x.tm) + x.min);
         ln('- ' + (x.tm ? x.tm + en + ' Uhr' : 'ohne Uhrzeit') + ' · ' + x.type + ' · ' + x.min + ' min · Intensität ' + INT[x.lv] + (inf.tss ? ' · TSS ' + r0(inf.tss) : '') + (inf.ifactor ? ' · IF ' + inf.ifactor.toFixed(2) : '') + ' · Energie ca. ' + r0(inf.kcal) + ' kcal (' + inf.basis + ') · ' + (x.src === 'act' ? 'absolviert' : 'geplant') + (x.title ? ' · „' + x.title + '“' : ''));
         ln('  - App-Richtwerte: vorher ' + inf.pre + ' g Carbs (' + inf.preWhen + '), während ' + inf.during + ' g Carbs (' + inf.gph + ' g/h), danach ' + inf.post + ' g Carbs und ' + inf.postP + ' g Eiweiß');
+        var dc = 0, dn = 0;
+        r.meals.forEach(function (m) { if (sessOfMeal(r.sess, m) === i) { dc += m.c; dn++; } });
+        ln('  - Eingetragene Carbs während der Einheit (über die ganze Dauer ' + tfmt(tmin(x.tm) === null ? 0 : tmin(x.tm)) + (tmin(x.tm) === null ? '' : ' bis ' + tfmt(tmin(x.tm) + x.min)) + ' Uhr): ' + (dn ? r0(dc) + ' g, das sind ' + r0(dc / (x.min / 60)) + ' g pro Stunde (Richtwert ' + inf.during + ' g)' : 'keine eingetragen (Richtwert ' + inf.during + ' g)'));
         if (x.desc) ln('  - Beschreibung: ' + String(x.desc).replace(/\s*\n\s*/g, '; '));
       });
       ln();
@@ -1715,8 +1785,8 @@
       ln();
       if (!r.groups.length) ln('Nichts gegessen eingetragen.');
       r.groups.forEach(function (g) {
-        var rl = relLabel(g.time, r.sess);
-        ln('- ' + (g.label || KINDS[g.kind] || g.kind) + ' um ' + (g.time || '?') + ' Uhr' + (rl ? ' (' + rl + ')' : '') + ': ' + r0(g.kcal) + ' kcal, ' + r0(g.c) + ' g C, ' + r0(g.p) + ' g P, ' + r0(g.f) + ' g F');
+        var rl = relLabel(g.time, r.sess, g.kind === 'during' ? 'during' : '');
+        ln('- ' + (g.label || KINDS[g.kind] || g.kind) + (g.kind === 'during' ? '' : ' um ' + (g.time || '?') + ' Uhr') + (rl ? ' (' + rl + ')' : '') + ': ' + r0(g.kcal) + ' kcal, ' + r0(g.c) + ' g C, ' + r0(g.p) + ' g P, ' + r0(g.f) + ' g F');
         ln();
         ln('  | Uhrzeit | Lebensmittel | Menge g | kcal | Carbs g | Eiweiß g | Fett g | Ballaststoffe g | Kategorie |');
         ln('  |---|---|---|---|---|---|---|---|---|');
@@ -1751,11 +1821,11 @@
     INT: INT, TYPES: TYPES, GOALS: GOALS, VITN: VITN, COLN: COLN,
     iso: iso, today: today, addDays: addDays, parseDay: parseDay, dayLabel: dayLabel, dayLabelLong: dayLabelLong, r0: r0, esc: esc, de: de,
     parseFoods: parseFoods, searchFoods: searchFoods, mealFrom: mealFrom, norm: norm,
-    isCommute: isCommute, bmr: bmr, mapType: mapType, lvFromLoad: lvFromLoad, intensityFromTss: intensityFromTss, parseWorkoutText: parseWorkoutText, zonesOf: zonesOf, macroPct: macroPct, ZONE_NAMES: ZONE_NAMES, ZONE_UPPER: ZONE_UPPER, sessInfo: sessInfo, daySessions: daySessions, target: target,
+    isCommute: isCommute, bmr: bmr, mapType: mapType, lvFromLoad: lvFromLoad, intensityFromTss: intensityFromTss, parseWorkoutText: parseWorkoutText, zonesOf: zonesOf, macroPct: macroPct, macroGkg: macroGkg, GKG_LIM: GKG_LIM, guessGroup: guessGroup, ZONE_NAMES: ZONE_NAMES, ZONE_UPPER: ZONE_UPPER, sessInfo: sessInfo, daySessions: daySessions, target: target,
     parseLine: parseLine, dayStats: dayStats, ampel: ampel, analyze: analyze,
     DEF_MT: DEF_MT, KINDS: KINDS, tmin: tmin, tfmt: tfmt, hmText: hmText, trainWin: trainWin, guessKind: guessKind, mealPlan: mealPlan, matchMeals: matchMeals, slotKind: slotKind, slotInst: slotInst, slotLabel: slotLabel, relLabel: relLabel, fuelCheck: fuelCheck,
     normSplits: normSplits, normPlanned: normPlanned, normRules: normRules, ruleLines: ruleLines, rulesPrompt: rulesPrompt, SHAKE_DEF: SHAKE_DEF, glucoseOf: glucoseOf, exportMd: exportMd, PAL: PAL, LVL_NAME: LVL_NAME, LVL_DESC: LVL_DESC, nowMinutes: nowMinutes, groupMeals: groupMeals, pieSvg: pieSvg, pieCaption: pieCaption, pieLegend: pieLegend, dayChartSvg: dayChartSvg, dayChartHtml: dayChartHtml, dayReview: dayReview, reviewHtml: reviewHtml, parseLabel: parseLabel,
-    reportHtml: reportHtml, reportParts: reportParts, METRICS: METRICS, trendChartSvg: trendChartSvg, trendTableHtml: trendTableHtml, trendDayHtml: trendDayHtml, wSorted: wSorted, weightStats: weightStats, weightChartSvg: weightChartSvg, wTrendAt: wTrendAt, dayListHtml: dayListHtml, toCsv: toCsv, chartSvg: chartSvg
+    noteOf: noteOf, notesInRange: notesInRange, reportHtml: reportHtml, reportParts: reportParts, METRICS: METRICS, trendChartSvg: trendChartSvg, trendTableHtml: trendTableHtml, trendDayHtml: trendDayHtml, wSorted: wSorted, weightStats: weightStats, weightChartSvg: weightChartSvg, wTrendAt: wTrendAt, dayListHtml: dayListHtml, toCsv: toCsv, chartSvg: chartSvg
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = API;
   root.TP = API;
