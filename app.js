@@ -873,13 +873,23 @@
     return h + '</section>';
   }
 
+  /* v40: gespeicherte Mahlzeit mit Portion: Zutaten sind auf EINE Portion umgerechnet (por.g Gramm) */
+  function scaleSetItems(items, f) {
+    return items.map(function (i) { var o = Object.assign({}, i); ['g', 'kcal', 'c', 'p', 'f', 'fi'].forEach(function (k) { o[k] = Math.round((i[k] || 0) * f * 1000) / 1000; }); return o; });
+  }
+  function setAsFood(st) {
+    var t = { g: 0, k: 0, c: 0, p: 0, f: 0, fi: 0 };
+    st.items.forEach(function (i) { t.g += i.g || 0; t.k += i.kcal || 0; t.c += i.c || 0; t.p += i.p || 0; t.f += i.f || 0; t.fi += i.fi || 0; });
+    var x = t.g > 0 ? 100 / t.g : 0;
+    return { id: 'set_' + st.id, set: st.id, n: st.title, k: t.k * x, c: t.c * x, p: t.p * x, f: t.f * x, fi: t.fi * x, gr: '', co: '', v: '', pn: 'Portion', pg: st.por.g };
+  }
   function setsHtml() {
     var sets = S.profile.sets || [], t = q.trim().toLowerCase();
     var list = sets.filter(function (x) { return !t || x.title.toLowerCase().indexOf(t) >= 0; });
     if (!list.length) return '';
     return '<div class="eyebrow" style="margin:10px 0 4px">Gespeicherte Mahlzeiten</div><div class="res">' + list.map(function (x) {
       var k = 0, c = 0; x.items.forEach(function (i) { k += i.kcal; c += i.c; });
-      return '<button data-a="addset" data-id="' + esc(x.id) + '">' + esc(x.title) + '<span>' + r0(k) + ' kcal · ' + r0(c) + ' C · ' + x.items.length + ' Zutaten</span></button>';
+      return '<button data-a="addset" data-id="' + esc(x.id) + '">' + esc(x.title) + '<span>' + (x.por ? '1 Portion = ' + r0(x.por.g) + ' g · ' : '') + r0(k) + ' kcal · ' + r0(c) + ' C' + (x.por ? '' : ' · ' + x.items.length + ' Zutaten') + '</span></button>';
     }).join('') + '</div>';
   }
   function dishHtml() {
@@ -982,7 +992,7 @@
         (isVO(sel.gr) ? '<div class="full"><div class="eyebrow" style="margin-bottom:6px">Zubereitung</div><div class="chips" role="group" aria-label="Zubereitung"><button type="button" class="chip' + (selCook ? '' : ' on') + '" data-a="cook" data-v="" aria-pressed="' + !selCook + '">roh</button><button type="button" class="chip' + (selCook ? ' on' : '') + '" data-a="cook" data-v="g" aria-pressed="' + selCook + '">gegart / gekocht</button></div></div>' : '') + '</div>' +
         '<div class="note" id="selprev">' + selPreview() + '</div><div style="display:flex;gap:8px;margin-top:10px"><button class="btn" data-a="addmeal">Zu ' + esc(T.slotLabel(ctx.kind, ctx.inst)) + ' hinzufügen</button><button class="btn ghost" data-a="cancelsel">Abbrechen</button></div></section>';
     }
-    if ((S.profile.sets || []).length) h += '<details class="card"><summary><b>Gespeicherte Mahlzeiten verwalten</b></summary>' + S.profile.sets.map(function (x) { return '<div class="item"><span>' + esc(x.title) + ' · ' + x.items.map(function (i) { return esc(i.name) + ' ' + r0(i.g) + ' g'; }).join(', ') + '</span><button class="x" data-a="delset" data-id="' + esc(x.id) + '" aria-label="Mahlzeit löschen">×</button></div>'; }).join('') + '</details>';
+    if ((S.profile.sets || []).length) h += '<details class="card"><summary><b>Gespeicherte Mahlzeiten verwalten</b></summary>' + S.profile.sets.map(function (x) { return '<div class="item"><span>' + esc(x.title) + (x.por ? ' · 1 Portion = ' + r0(x.por.g) + ' g' : '') + ' · ' + x.items.map(function (i) { return esc(i.name) + ' ' + de(i.g, i.g < 10 ? 1 : 0) + ' g'; }).join(', ') + '</span><button class="chip" data-a="setpor" data-id="' + esc(x.id) + '">Portion</button><button class="x" data-a="delset" data-id="' + esc(x.id) + '" aria-label="Mahlzeit löschen">×</button></div>'; }).join('') + '</details>';
     h += barcodeCard();
     h += '<details class="card"><summary><b>Eigenes Lebensmittel anlegen</b></summary><form class="form" id="customform" style="margin-top:12px">' +
       '<label class="f full" for="c-n">Name<input id="c-n" type="text" required maxlength="60"></label>' +
@@ -998,7 +1008,7 @@
     var rid = 'row-' + x.key.replace('#', '-');
     h += '<article class="card eat' + (open ? ' open' : '') + '" id="' + rid + '"><div class="eat-head"><div class="eat-main"><div class="slot-line">' + (it.length ? '<button type="button" class="exp" data-a="expmeal" data-key="' + esc(x.key) + '" aria-label="' + esc(x.label) + ' als Grafik exportieren" title="Als Grafik exportieren"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3"/><path d="M7.5 7.5 12 3l4.5 4.5"/><path d="M5 12v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg></button>' : '') + '<div class="slot-title">' + esc(x.label) + '</div></div><div class="eat-time">' + esc(x.time || '') + (x.plan && x.plan.c > 0 && !it.length ? ' · Ziel ca. ' + r0(x.plan.c) + ' g Carbs' : '') + '</div></div>' +
       (x.pend && !open ? '<button class="x" data-a="nmdrop" data-key="' + esc(x.key) + '" aria-label="Mahlzeit entfernen">×</button>' : '') +
-      (x.plan && !x.pend && (SPLIT_KEYS.indexOf(x.kind) >= 0 || x.plan.pid) ? '<button type="button" class="dots" data-a="rowmenu" data-key="' + esc(x.key) + '" aria-haspopup="dialog" aria-label="Weitere Optionen für ' + esc(x.label) + '" title="Weitere Optionen"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>' : '') + '<button class="plus' + (open ? ' on' : '') + '" data-a="openmeal" data-k="' + x.kind + '" data-n="' + x.inst + '" data-tm="' + esc(x.time || '') + '" aria-expanded="' + open + '" aria-label="' + (open ? 'Schließen' : 'Zu ' + esc(x.label) + ' hinzufügen') + '">' + (open ? '–' : '+') + '</button></div>';
+      ((x.plan && !x.pend && (SPLIT_KEYS.indexOf(x.kind) >= 0 || x.plan.pid)) || (!x.plan && !x.pend && x.items.length && SPLIT_KEYS.indexOf(x.kind) >= 0) ? '<button type="button" class="dots" data-a="rowmenu" data-key="' + esc(x.key) + '" aria-haspopup="dialog" aria-label="Weitere Optionen für ' + esc(x.label) + '" title="Weitere Optionen"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg></button>' : '') + '<button class="plus' + (open ? ' on' : '') + '" data-a="openmeal" data-k="' + x.kind + '" data-n="' + x.inst + '" data-tm="' + esc(x.time || '') + '" aria-expanded="' + open + '" aria-label="' + (open ? 'Schließen' : 'Zu ' + esc(x.label) + ' hinzufügen') + '">' + (open ? '–' : '+') + '</button></div>';
     if (it.length) {
       var e = sumMacros(it), kc = 4 * e.c + 4 * e.p + 9 * e.f;
       h += '<div class="eat-sum"><div class="eat-macros"><span class="c">' + r0(e.c) + ' C</span><span class="p">' + r0(e.p) + ' P</span><span class="f">' + r0(e.f) + ' F</span><span class="k">' + r0(kc) + ' kcal</span></div><div class="eat-foods">' + esc(foodsShort(it)) + '</div>' +
@@ -1566,7 +1576,7 @@
   }
 
   /* ---------- Mahlzeit auf mehrere Uhrzeiten aufteilen (v29), Fenster hinter den drei Punkten ---------- */
-  var APP_VERSION = 38;
+  var APP_VERSION = 40;
   var SPLIT_KEYS = ['frueh', 'mittag', 'abend', 'snack'], SPLIT_MT = { frueh: 'b', mittag: 'l', abend: 'd', snack: 's' };
   var SPLIT_PRE = { 2: [[50, 50], [60, 40], [70, 30], [30, 70]], 3: [[34, 33, 33], [50, 25, 25], [25, 50, 25], [40, 30, 30]], 4: [[25, 25, 25, 25], [40, 20, 20, 20]] };
   var mo = null, lastSplit = null;
@@ -1652,7 +1662,7 @@
   function moBody() {
     var h = '';
     if (mo.step === 'menu') {
-      h += '<button type="button" class="mo-opt" data-m="split"><b>Auf mehrere Uhrzeiten aufteilen</b><span>Zum Beispiel ein Pausenbrot, das du zur Hälfte in der ersten und zur Hälfte in der zweiten Pause isst.</span>' +
+      if (!mo.noPlan) h += '<button type="button" class="mo-opt" data-m="split"><b>Auf mehrere Uhrzeiten aufteilen</b><span>Zum Beispiel ein Pausenbrot, das du zur Hälfte in der ersten und zur Hälfte in der zweiten Pause isst.</span>' +
         (mo.cur ? '<em>Aktiv: ' + mo.cur.map(function (p) { return esc(p.t) + ' (' + p.w + ' %)'; }).join(' · ') + '</em>' : '') + '</button>';
       if (mo.items.length) h += '<button type="button" class="mo-opt" data-m="food"><b>Eingetragenes Essen aufteilen</b><span>Nur für diesen Tag: Die ' + mo.items.length + ' eingetragenen Lebensmittel werden im gewählten Verhältnis auf mehrere Uhrzeiten verteilt, zum Beispiel halb um 9:50 und halb um 11:40 Uhr.</span></button>';
       if (lastSplit && lastSplit.day === cur) h += '<button type="button" class="mo-opt" data-m="undo"><b>Letzte Aufteilung rückgängig machen</b><span>' + esc(lastSplit.label) + ' wieder zusammenfügen.</span></button>';
@@ -1714,10 +1724,10 @@
   }
   function moOpenKey(key, trigger) {
     var r = T.analyze(model(), cur, cur)[0], row = mealRows(r).filter(function (x) { return x.key === key; })[0];
-    if (!row || !row.plan || SPLIT_KEYS.indexOf(row.kind) < 0) return;
-    var mt = Object.assign({}, T.DEF_MT, S.profile.mt || {}), existing = (T.normSplits(S.profile.splits).splits || {})[row.kind] || null;
-    var pl = row.plan, total = pl.part ? pl.c * 100 / pl.part.w : pl.c;
-    mo = { items: row.items.slice(), srcKey: key, mode: 'plan', kind: row.kind, label: T.KINDS[row.kind], step: 'menu', base: mt[SPLIT_MT[row.kind]], cur: existing, n: existing ? existing.length : 2, role: !!pl.role, total: total, focus: trigger, parts: [] };
+    if (!row || SPLIT_KEYS.indexOf(row.kind) < 0 || (!row.plan && !row.items.length)) return;
+    var mt = Object.assign({}, T.DEF_MT, S.profile.mt || {}), existing = row.plan ? (T.normSplits(S.profile.splits).splits || {})[row.kind] || null : null;
+    var pl = row.plan || { c: 0 }, total = pl.part ? pl.c * 100 / pl.part.w : pl.c;
+    mo = { items: row.items.slice(), srcKey: key, mode: row.plan ? 'plan' : 'food', noPlan: !row.plan, kind: row.kind, label: row.plan ? T.KINDS[row.kind] : row.label, step: row.plan ? 'menu' : 'split', base: row.plan ? mt[SPLIT_MT[row.kind]] : (row.time || firstTime(row.items) || mt[SPLIT_MT[row.kind]]), cur: existing, n: existing ? existing.length : 2, role: !!pl.role, total: total, focus: trigger, parts: [] };
     if (existing) mo.parts = existing.map(function (p) { return { t: p.t, w: p.w }; });
     else { mo.parts = [{ t: mo.base, w: 50 }]; moSetN(2); }
     var el = document.createElement('div'); el.id = 'mo'; el.className = 'mo';
@@ -1729,7 +1739,7 @@
       if (a === 'close') { moClose(); return; }
       if (a === 'split' || a === 'food') { mo.mode = a === 'food' ? 'food' : 'plan'; mo.step = 'split'; moInit(); moPaint(); return; }
       if (a === 'undo') { moClose(); moUndo(); return; }
-      if (a === 'back') { mo.step = 'menu'; moPaint(); return; }
+      if (a === 'back') { if (mo.noPlan) { moClose(); return; } mo.step = 'menu'; moPaint(); return; }
       if (a === 'n') { moSetN(+v); moPaint(); return; }
       if (a === 'pre') { var pr = SPLIT_PRE[mo.n][+v]; mo.parts.forEach(function (p, i) { p.w = pr[i]; }); moPaint(); return; }
       if (a === 'save') moSave();
@@ -2096,14 +2106,31 @@
       if (!nm || !its.length) return;
       var ex = S.profile.sets.filter(function (x) { return x.title.toLowerCase() === nm.toLowerCase(); })[0];
       var packed = its.map(function (m) { return { name: m.name, g: m.g, kcal: m.kcal, c: m.c, p: m.p, f: m.f, fi: m.fi || 0, grp: m.grp || '', col: m.col || '', vit: m.vit || '', cook: m.cook || '' }; });
-      if (ex) { ex.items = packed; ex.u = Date.now(); } else S.profile.sets.push({ id: uid(), title: nm, items: packed, u: Date.now() });
-      S.profileU = Date.now(); save(); flash('Mahlzeit „' + nm + '“ gespeichert.'); render(); return;
+      var tot0 = packed.reduce(function (a, i) { return a + (i.g || 0); }, 0);
+      var pin = window.prompt('Wie viel Gramm ist EINE Portion? Die Mahlzeit wiegt zusammen ' + r0(tot0) + ' g. Zum Beispiel 60 für einen Shot aus 12 Portionen. Leer lassen, wenn die ganze Mahlzeit eine Portion ist.', ex && ex.por ? String(ex.por.g) : '');
+      if (pin === null) return;
+      var por = null, pv0 = Number(String(pin).replace(',', '.'));
+      if (pv0 >= 1 && pv0 < tot0) { por = { g: Math.round(pv0 * 10) / 10, n: Math.round(tot0 / pv0 * 10) / 10 }; packed = scaleSetItems(packed, pv0 / tot0); }
+      if (ex) { ex.items = packed; ex.u = Date.now(); if (por) ex.por = por; else delete ex.por; } else { var ns = { id: uid(), title: nm, items: packed, u: Date.now() }; if (por) ns.por = por; S.profile.sets.push(ns); }
+      S.profileU = Date.now(); save(); flash('Mahlzeit „' + nm + '“ gespeichert' + (por ? ' (1 Portion = ' + r0(por.g) + ' g, ' + de(por.n, 1) + ' Portionen aus der Menge)' : '') + '.'); render(); return;
     }
     if (a === 'addset') {
       var st = S.profile.sets.filter(function (x) { return x.id === d.id; })[0]; if (!st) return;
+      if (st.por) { sel = setAsFood(st); selG = st.por.g; selCook = false; render(); return; }
       ctxInit(false);
       st.items.forEach(function (it) { var m = Object.assign({}, it, { id: uid(), day: cur, t: ctxTime(), slot: ctxSlot(), u: Date.now() }); S.meals.push(m); });
       q = ''; save(); render(); flash('„' + st.title + '“ zu ' + T.slotLabel(ctx.kind, ctx.inst) + ' hinzugefügt.'); return;
+    }
+    if (a === 'setpor') {
+      var sp1 = S.profile.sets.filter(function (x) { return x.id === d.id; })[0]; if (!sp1) return;
+      var tg = sp1.items.reduce(function (a2, i) { return a2 + (i.g || 0); }, 0), basis = sp1.por ? tg * sp1.por.n : tg;
+      var pin2 = window.prompt('Wie viel Gramm ist EINE Portion von „' + sp1.title + '“? Die ganze Mahlzeit wiegt ' + r0(basis) + ' g. Leer lassen, um die Portion zu entfernen.', sp1.por ? String(sp1.por.g) : '');
+      if (pin2 === null) return;
+      var pv2 = Number(String(pin2).replace(',', '.'));
+      if (sp1.por) { sp1.items = scaleSetItems(sp1.items, sp1.por.n); delete sp1.por; }
+      var tg2 = sp1.items.reduce(function (a2, i) { return a2 + (i.g || 0); }, 0);
+      if (pv2 >= 1 && pv2 < tg2) { sp1.items = scaleSetItems(sp1.items, pv2 / tg2); sp1.por = { g: Math.round(pv2 * 10) / 10, n: Math.round(tg2 / pv2 * 10) / 10 }; }
+      sp1.u = Date.now(); S.profileU = Date.now(); save(); render(); flash(sp1.por ? '1 Portion „' + sp1.title + '“ = ' + r0(sp1.por.g) + ' g.' : 'Portion entfernt, die Mahlzeit wird wieder komplett hinzugefügt.'); return;
     }
     if (a === 'delset') { S.profile.sets = S.profile.sets.filter(function (x) { return x.id !== d.id; }); S.profileU = Date.now(); save(); render(); return; }
     if (a === 'resetmacros') { delete S.profile.macroPct; delete S.profile.macroGkg; delete S.profile.macroMode; S.profileU = Date.now(); save(); render(); return; }
@@ -2209,6 +2236,13 @@
       if (!sel || !(selG > 0)) return;
       ctxInit(false);
       var tm = ctxTime();
+      if (sel.set) {
+        var sst = S.profile.sets.filter(function (x) { return x.id === sel.set; })[0];
+        if (!sst || !sst.por) { sel = null; render(); return; }
+        scaleSetItems(sst.items, selG / sst.por.g).forEach(function (it) { S.meals.push(Object.assign({}, it, { id: uid(), day: cur, t: tm, slot: ctxSlot(), u: Date.now() })); });
+        flash(sst.title + ': ' + de(selG / sst.por.g, 1) + ' Portion(en), ' + r0(selG) + ' g, hinzugefügt.');
+        sel = null; selCook = false; q = ''; save(); render(); return;
+      }
       var m = T.mealFrom(sel, selG, cur, tm, ctxSlot()); m.id = uid(); m.u = Date.now();
       if (isVO(sel.gr)) { if (selCook) m.cook = 'g'; cookPref[sel.n] = selCook ? 'g' : ''; try { localStorage.setItem(COOKKEY, JSON.stringify(cookPref)); } catch (er) {} }
       S.meals.push(m);
