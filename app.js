@@ -691,7 +691,7 @@
   function polCfg() { return S.cfg.polar || (S.cfg.polar = {}); }
   function polProf() { return S.profile.polar || (S.profile.polar = {}); }
   var POL = {
-    redirect: function () { return location.origin + location.pathname; },
+    redirect: function () { return location.origin + location.pathname.replace(/index\.html$/, '').replace(/\/?$/, '/'); },
     call: function (action, extra, anon) {
       if (!SB.ready()) return Promise.reject(new Error('Supabase ist nicht eingerichtet.'));
       var go = function (tk) {
@@ -769,7 +769,14 @@
       b.kcalHr = e.kcal; b.cov = d === T.today() ? Math.min(e.cover, 69) : e.cover; b.strapMin = e.strapMin; b.rhr = Math.round(rhr);
     });
   }
-  function polAuto() { if (polConnected() && Date.now() - (polCfg().last || 0) > 30 * 60 * 1000) polSync(false); }
+  function polAuto() {
+    if (polConnected()) { if (Date.now() - (polCfg().last || 0) > 30 * 60 * 1000) polSync(false); return; }
+    /* Verbindung wurde evtl. in Safari hergestellt (die Home-Bildschirm-App hat einen eigenen Speicher): beim Server nachfragen */
+    if (S.auth && SB.ready() && navigator.onLine && Date.now() - (polCfg().chk || 0) > 5 * 60 * 1000) {
+      polCfg().chk = Date.now(); persist();
+      POL.call('status').then(function (j) { if (j && j.connected) { polCfg().on = true; polCfg().last = 0; polCfg().err = ''; persist(); render(); polSync(false); } }).catch(function () {});
+    }
+  }
 
   /* Heute: dezente Körper-Karte */
   function hrvDot(st) { return st === 'low' ? 'var(--low)' : st === 'high' ? 'var(--ok)' : st === 'ok' ? 'var(--ok)' : 'var(--muted)'; }
@@ -1757,7 +1764,7 @@
   }
 
   /* ---------- Mahlzeit auf mehrere Uhrzeiten aufteilen (v29), Fenster hinter den drei Punkten ---------- */
-  var APP_VERSION = 42;
+  var APP_VERSION = 43;
   var SPLIT_KEYS = ['frueh', 'mittag', 'abend', 'snack'], SPLIT_MT = { frueh: 'b', mittag: 'l', abend: 'd', snack: 's' };
   var SPLIT_PRE = { 2: [[50, 50], [60, 40], [70, 30], [30, 70]], 3: [[34, 33, 33], [50, 25, 25], [25, 50, 25], [40, 30, 30]], 4: [[25, 25, 25, 25], [40, 20, 20, 20]] };
   var mo = null, lastSplit = null;
