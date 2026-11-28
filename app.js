@@ -702,10 +702,20 @@
     }
   };
   function polConnected() { return !!polCfg().on; }
+  var polGo = '';
   function polStart() {
     if (!S.auth) { flash('Bitte zuerst im Profil anmelden, damit die Polar-Verbindung zu deinem Konto gehört.'); return; }
-    flash('Öffne Polar …');
-    POL.call('auth_url', { redirect: POL.redirect() }).then(function (j) { location.href = j.url; }).catch(function (e) { flash('Polar: ' + e.message); });
+    polGo = ''; polCfg().err = ''; flash('Öffne Polar …');
+    var done = false, tm = setTimeout(function () { if (!done) { polCfg().err = 'Keine Antwort von der Funktion „polar“ nach 20 Sekunden. In Supabase unter Edge Functions → polar → Logs nachsehen.'; persist(); render(); } }, 20000);
+    POL.call('auth_url', { redirect: POL.redirect() }).then(function (j) {
+      done = true; clearTimeout(tm);
+      if (!j || !j.url) { polCfg().err = 'Die Funktion hat keine Polar-Adresse geliefert: ' + JSON.stringify(j).slice(0, 160); persist(); render(); return; }
+      polGo = j.url; render(); flash('Weiter zu Polar … falls nichts passiert, tippe auf „Zu Polar“.');
+      setTimeout(function () { location.href = j.url; }, 150);
+    }).catch(function (e) {
+      done = true; clearTimeout(tm);
+      polCfg().err = 'Fehler beim Aufruf (' + (e.status || 'keine Verbindung') + '): ' + e.message; persist(); render();
+    });
   }
   function polReturn() {
     var q = new URLSearchParams(location.search), code = q.get('code'), st = q.get('state');
@@ -838,7 +848,7 @@
     var h = '<section class="card form" id="polarcard"><div class="full eyebrow">Polar-Uhr</div>';
     h += '<p class="note full" style="margin:0">Schlaf, HRV und Tagespuls kommen über die Polar-Cloud (Flow) in die App. Bei Einheiten mit Pulsgurt wird der Puls des Gurts statt des Handgelenkpulses verwendet. Die Uhr muss dafür mit der Polar-Flow-App synchronisiert sein.</p>';
     if (!on) {
-      h += S.auth ? '<button type="button" class="btn full" data-a="polconnect">Mit Polar verbinden</button>' : '<p class="note full">Zum Verbinden bitte oben anmelden.</p>';
+      h += (polGo ? '<a class="btn full" href="' + esc(polGo) + '" style="text-align:center;text-decoration:none">Zu Polar</a>' : '') + (S.auth ? '<button type="button" class="btn full" data-a="polconnect">Mit Polar verbinden</button>' : '<p class="note full">Zum Verbinden bitte oben anmelden.</p>');
       if (c.err) h += '<p class="note full scanner-error">' + esc(c.err) + '</p>';
     } else {
       h += '<p class="full" style="margin:0"><b>Verbunden</b>' + (c.last ? ' · zuletzt abgerufen ' + new Date(c.last).toLocaleString('de-DE', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : '') + '</p>';
@@ -1747,7 +1757,7 @@
   }
 
   /* ---------- Mahlzeit auf mehrere Uhrzeiten aufteilen (v29), Fenster hinter den drei Punkten ---------- */
-  var APP_VERSION = 41;
+  var APP_VERSION = 42;
   var SPLIT_KEYS = ['frueh', 'mittag', 'abend', 'snack'], SPLIT_MT = { frueh: 'b', mittag: 'l', abend: 'd', snack: 's' };
   var SPLIT_PRE = { 2: [[50, 50], [60, 40], [70, 30], [30, 70]], 3: [[34, 33, 33], [50, 25, 25], [25, 50, 25], [40, 30, 30]], 4: [[25, 25, 25, 25], [40, 20, 20, 20]] };
   var mo = null, lastSplit = null;
