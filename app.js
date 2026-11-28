@@ -684,6 +684,175 @@
     return '<div class="status"><span>intervals.icu: ' + esc(S.cfg.istat || 'noch nicht abgerufen') + '</span><button class="btn ghost sm" data-a="isyncnow"' + (isyncBusy ? ' disabled' : '') + '>Aktualisieren</button></div>';
   }
 
+  /* ---------- Polar-Uhr (v41): Schlaf, HRV, Puls, Energie ---------- */
+  var HRKEY = 'tankplan.hr', bodyOpen = false, polBusy = false;
+  function hrLoad() { try { var j = JSON.parse(localStorage.getItem(HRKEY) || 'null'); if (j && j.days) return j; } catch (e) {} return { days: {}, exs: [] }; }
+  function hrSave(h) { try { localStorage.setItem(HRKEY, JSON.stringify(h)); } catch (e) {} }
+  function polCfg() { return S.cfg.polar || (S.cfg.polar = {}); }
+  function polProf() { return S.profile.polar || (S.profile.polar = {}); }
+  var POL = {
+    redirect: function () { return location.origin + location.pathname; },
+    call: function (action, extra, anon) {
+      if (!SB.ready()) return Promise.reject(new Error('Supabase ist nicht eingerichtet.'));
+      var go = function (tk) {
+        return fetch(SB.url() + '/functions/v1/polar', { method: 'POST', headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: 'Bearer ' + tk, 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ action: action }, extra || {})) })
+          .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { if (r.status === 404) throw new Error('Die Funktion „polar“ ist in Supabase noch nicht angelegt (siehe POLAR-EINRICHTUNG.md).'); if (!r.ok) { var e = new Error(j.error || ('Fehler ' + r.status)); e.code = j.error; e.status = r.status; throw e; } return j; }); });
+      };
+      return anon ? go(CFG.SUPABASE_ANON_KEY) : SB.token().then(go);
+    }
+  };
+  function polConnected() { return !!polCfg().on; }
+  function polStart() {
+    if (!S.auth) { flash('Bitte zuerst im Profil anmelden, damit die Polar-Verbindung zu deinem Konto gehört.'); return; }
+    flash('Öffne Polar …');
+    POL.call('auth_url', { redirect: POL.redirect() }).then(function (j) { location.href = j.url; }).catch(function (e) { flash('Polar: ' + e.message); });
+  }
+  function polReturn() {
+    var q = new URLSearchParams(location.search), code = q.get('code'), st = q.get('state');
+    if (!code || !st) { if (q.get('error') && q.get('state')) { history.replaceState(null, '', POL.redirect()); flash('Polar-Verbindung abgebrochen.'); } return; }
+    history.replaceState(null, '', POL.redirect());
+    flash('Verbinde mit Polar …');
+    POL.call('connect', { code: code, state: st, redirect: POL.redirect() }, true).then(function () {
+      polCfg().on = true; polCfg().err = ''; persist(); render(); return polSync(true);
+    }).catch(function (e) { polCfg().err = e.message; persist(); render(); flash('Polar: ' + e.message); });
+  }
+  function polSync(manual) {
+    if (polBusy || !polConnected() || !navigator.onLine) return Promise.resolve();
+    polBusy = true; var c = polCfg(), to = T.today(), first = !c.last, from = T.addDays(to, first ? -27 : -3);
+    if (manual) { flash(first ? 'Lade die letzten 28 Tage von Polar …' : 'Hole neue Daten von Polar …'); }
+    return POL.call('sync', { from: from, to: to }).then(function (j) {
+      polApply(j); c.last = Date.now(); c.err = ''; c.diag = j.diag || null; c.range = [j.from, j.to];
+      S.profileU = Date.now(); save(); polBusy = false; render();
+      if (manual) { var n = Object.keys(j.days || {}).length; flash(n ? 'Polar: Daten von ' + n + ' Tagen übernommen.' : 'Polar hat keine neuen Daten geliefert. Synchronisiere die Uhr in der Polar-Flow-App und versuche es erneut.'); }
+    }).catch(function (e) {
+      polBusy = false;
+      if (e.status === 409) { c.on = false; c.err = 'Nicht mehr verbunden.'; } else if (e.status === 401 && e.code === 'polar_auth') { c.on = false; c.err = 'Polar hat den Zugang beendet. Bitte neu verbinden.'; } else c.err = e.message;
+      persist(); render(); if (manual) flash('Polar: ' + c.err);
+    });
+  }
+  function polApply(j) {
+    var P = S.profile, hr = hrLoad(), mode = polProf().rule || 'auto';
+    P.body = P.body || {};
+    Object.keys(j.days || {}).forEach(function (d) {
+      var x = j.days[d], b = P.body[d] || (P.body[d] = {});
+      if (x.sleep) b.sleep = T.sleepCompact(x.sleep);
+      if (x.nr) b.nr = { hrv: x.nr.hrv, hr: x.nr.hr, rr: x.nr.rr, breath: x.nr.breath, ans: x.nr.ans, status: x.nr.status };
+      if (x.act) { b.kcalP = x.act.cal; b.steps = x.act.steps; b.actKcal = x.act.act; }
+      if (x.hr) hr.days[d] = x.hr;
+    });
+    (j.ex || []).forEach(function (e) { var i = hr.exs.map(function (z) { return z.id; }).indexOf(e.id); if (i >= 0) hr.exs[i] = e; else hr.exs.push(e); });
+    var cut = T.addDays(T.today(), -40);
+    Object.keys(hr.days).forEach(function (d) { if (d < cut) delete hr.days[d]; });
+    hr.exs = hr.exs.filter(function (e) { return e.start.slice(0, 10) >= cut; });
+    hrSave(hr);
+    polRecalc(hr);
+    var cut2 = T.addDays(T.today(), -120);
+    Object.keys(P.body).forEach(function (d) { if (d < cut2) delete P.body[d]; });
+    var cal = T.polarCalib(model()); polProf().kn = cal.n; if (cal.k) polProf().k = cal.k; else delete polProf().k;
+  }
+  function polRecalc(hr) {
+    var P = S.profile, mode = polProf().rule || 'auto';
+    Object.keys(hr.days).forEach(function (d) {
+      var b = P.body[d] || (P.body[d] = {}), rhr = (b.nr && b.nr.hr) || (b.sleep && b.sleep.hrMin) || 0;
+      if (!rhr) { var v = hr.days[d].map(function (q) { return q[1]; }).sort(function (a, c) { return a - c; }); rhr = v.length ? v[Math.floor(v.length * 0.05)] : 60; }
+      var e = T.hrEnergy(P, d, hr.days[d], hr.exs, rhr, mode);
+      b.kcalHr = e.kcal; b.cov = d === T.today() ? Math.min(e.cover, 69) : e.cover; b.strapMin = e.strapMin; b.rhr = Math.round(rhr);
+    });
+  }
+  function polAuto() { if (polConnected() && Date.now() - (polCfg().last || 0) > 30 * 60 * 1000) polSync(false); }
+
+  /* Heute: dezente Körper-Karte */
+  function hrvDot(st) { return st === 'low' ? 'var(--low)' : st === 'high' ? 'var(--ok)' : st === 'ok' ? 'var(--ok)' : 'var(--muted)'; }
+  function bodyCardHtml(day) {
+    var b = T.bodyOf(S.profile, day);
+    if (!b || !(b.sleep || b.nr || b.kcalHr)) return polConnected() && day === T.today() ? '<p class="note" style="margin:0">Polar ist verbunden. Sobald die Uhr mit der Polar-Flow-App synchronisiert hat, erscheinen hier Schlaf und HRV (Profil → Polar → Jetzt abrufen).</p>' : '';
+    var sl = b.sleep, hv = T.hrvStatus(S.profile, day), chips = '';
+    if (sl) chips += '<span class="bchip"><i style="background:var(--prot)"></i>Schlaf <b>' + esc(T.hm(sl.tot)) + '</b> · ' + esc(T.sleepLabel(sl)) + '</span>';
+    if (hv) chips += '<span class="bchip"><i style="background:' + hrvDot(hv.st) + '"></i>HRV <b>' + hv.v + ' ms</b> · ' + ({ low: 'niedrig', ok: 'normal', high: 'hoch', unklar: 'noch kein Vergleich' }[hv.st]) + '</span>';
+    var h = '<section class="card bodycard" aria-label="Schlaf und HRV"><button type="button" class="bhead" data-a="bodytog" aria-expanded="' + bodyOpen + '"><span class="eyebrow">Körper · letzte Nacht</span><span class="bchips">' + chips + '</span><span class="bmore">' + (bodyOpen ? '▴' : '▾') + '</span></button>';
+    if (bodyOpen) h += bodyDetailHtml(day, b, sl, hv);
+    return h + '</section>';
+  }
+  function stageBar(sl) {
+    var t = sl.deep + sl.rem + sl.light + sl.intr || 1, seg = function (v, c, n) { return v ? '<span style="flex:' + v + ';background:' + c + '" title="' + n + ' ' + v + ' min"></span>' : ''; };
+    return '<div class="sbar" role="img" aria-label="Schlafphasen">' + seg(sl.deep, '#2F5D8C', 'Tief') + seg(sl.rem, '#16836F', 'REM') + seg(sl.light, '#8BB8D8', 'Leicht') + seg(sl.intr, '#D98719', 'Wach') + '</div>' +
+      '<div class="sleg"><span><i style="background:#2F5D8C"></i>Tief ' + sl.deep + ' min</span><span><i style="background:#16836F"></i>REM ' + sl.rem + ' min</span><span><i style="background:#8BB8D8"></i>Leicht ' + sl.light + ' min</span><span><i style="background:#D98719"></i>Wach ' + sl.intr + ' min</span></div>';
+  }
+  function bodyDetailHtml(day, b, sl, hv) {
+    var h = '<div class="bdet">';
+    if (sl) {
+      h += '<div class="eyebrow">Schlaf</div><p style="margin:4px 0 6px"><b>' + esc(T.hm(sl.tot)) + '</b>' + (sl.st ? ' · ' + esc(sl.st) + ' bis ' + esc(sl.en) + ' Uhr' : '') + (sl.score != null ? ' · Polar-Schlafscore <b>' + sl.score + '</b>' : '') + '</p>' + stageBar(sl);
+      var rows = [];
+      if (sl.dur != null) rows.push(['Dauer', sl.dur]); if (sl.sol != null) rows.push(['Ruhe (wenig Wachphasen)', sl.sol]); if (sl.reg != null) rows.push(['Erholung (Tief und REM)', sl.reg]);
+      if (rows.length) h += '<p class="note" style="margin:8px 0 0">Polar-Teilnoten (von 5): ' + rows.map(function (x) { return esc(x[0]) + ' ' + de(x[1], 1); }).join(' · ') + '</p>';
+      h += '<p class="note" style="margin:6px 0 0">' + esc(T.sleepNote(sl)) + (sl.hrMin ? ' · niedrigster Puls ' + sl.hrMin + ' bpm' : '') + '</p>';
+    }
+    if (hv) {
+      h += '<div class="eyebrow" style="margin-top:12px">HRV (Erholung)</div><p style="margin:4px 0 0"><b>' + hv.v + ' ms</b>' + (hv.base ? ' · dein Schnitt ' + hv.base + ' ms (' + hv.n + ' Nächte)' : '') + '</p><p class="note" style="margin:4px 0 0">' + esc(hv.text) + '</p>' +
+        '<p class="note" style="margin:4px 0 0">' + (b.nr && b.nr.hr ? 'Ruhepuls nachts ' + b.nr.hr + ' bpm' : '') + (b.nr && b.nr.breath ? ' · Atmung ' + de(b.nr.breath, 1) + ' pro min' : '') + '. Die HRV schwankt von Nacht zu Nacht; wichtig ist der Trend. Das ist eine Orientierung, keine Diagnose.</p>';
+    }
+    if (b.kcalHr) {
+      var t = T.target(S.profile, [], [], (S.profile.lvls || {})[day]);
+      h += '<div class="eyebrow" style="margin-top:12px">Energie aus dem Puls</div><p style="margin:4px 0 0"><b>ca. ' + b.kcalHr + ' kcal</b>' + (day === T.today() ? ' bis jetzt' : '') + ' · Pulsdaten für ' + (b.cov || 0) + ' % des Tages' + (b.strapMin ? ' · in Einheiten mit Pulsgurt zählt der Gurt (' + b.strapMin + ' min)' : '') + '</p>' +
+        '<p class="note" style="margin:4px 0 0">Zum Vergleich: Grundumsatz mal Alltagsstufe sind ' + t.base + ' kcal plus Training. Das Polar-Ergebnis ist eine Schätzung aus dem Puls' + (b.kcalP ? '; die Uhr selbst meldet ' + b.kcalP + ' kcal' : '') + '.</p>';
+    }
+    return h + '</div>';
+  }
+  /* Auswertung: Schlaf, HRV, Puls und Essenszeit */
+  function bodyEvalHtml(rows) {
+    var P = S.profile, have = rows.filter(function (r) { var b = T.bodyOf(P, r.day); return b && (b.sleep || b.nr); });
+    if (!have.length) return polConnected() ? '<section class="card"><div class="eyebrow">Schlaf und HRV</div><p class="note">Noch keine Polar-Daten im Zeitraum.</p></section>' : '';
+    var n = rows.length, W = 360, H = 150, L = 34, R = 8, Tp = 10, B = 22, pw = W - L - R, ph = H - Tp - B, mx = 600;
+    have.forEach(function (r) { var s = T.bodyOf(P, r.day).sleep; if (s && s.tot + s.intr > mx) mx = s.tot + s.intr; });
+    mx = Math.ceil(mx / 120) * 120;
+    var X = function (i) { return L + (i + 0.5) / n * pw; }, Y = function (v) { return Tp + ph - v / mx * ph; }, bw = Math.max(2, pw / n * 0.7);
+    var s = '<svg class="vchart" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Schlafdauer pro Nacht">';
+    for (var v = 0; v <= mx; v += 120) s += '<line x1="' + L + '" x2="' + (W - R) + '" y1="' + Y(v) + '" y2="' + Y(v) + '" class="gl"/><text x="' + (L - 4) + '" y="' + (Y(v) + 3.5) + '" text-anchor="end" class="ax">' + (v / 60) + ' h</text>';
+    rows.forEach(function (r, i) {
+      var sl = (T.bodyOf(P, r.day) || {}).sleep; if (!sl) return; var y0 = Y(0);
+      [[sl.deep, '#2F5D8C'], [sl.rem, '#16836F'], [sl.light, '#8BB8D8']].forEach(function (z) { if (!z[0]) return; var h0 = z[0] / mx * ph; y0 -= h0; s += '<rect x="' + (X(i) - bw / 2) + '" y="' + y0 + '" width="' + bw + '" height="' + h0 + '" fill="' + z[1] + '"/>'; });
+    });
+    var step = n > 45 ? 14 : n > 20 ? 7 : 1;
+    rows.forEach(function (r, i) { if ((i % step === 0 && n - 1 - i >= step - 2) || i === n - 1) s += '<text x="' + X(i) + '" y="' + (H - 6) + '" text-anchor="middle" class="ax">' + r.day.slice(8) + '.' + r.day.slice(5, 7) + '.</text>'; });
+    s += '</svg>';
+    var hv = have.map(function (r) { return { d: r.day, v: (T.bodyOf(P, r.day).nr || {}).hrv, rh: (T.bodyOf(P, r.day).nr || {}).hr || (T.bodyOf(P, r.day).sleep || {}).hrMin }; });
+    var avg = function (f) { var a = hv.map(f).filter(function (x) { return x > 0; }); return a.length ? a.reduce(function (p, c) { return p + c; }, 0) / a.length : null; };
+    var sls = have.map(function (r) { return T.bodyOf(P, r.day).sleep; }).filter(Boolean), asl = sls.length ? sls.reduce(function (p, c) { return p + c.tot; }, 0) / sls.length : null;
+    var out = '<section class="card"><div class="eyebrow" style="margin-bottom:6px">Schlaf pro Nacht</div>' + s +
+      '<div class="sleg"><span><i style="background:#2F5D8C"></i>Tief</span><span><i style="background:#16836F"></i>REM</span><span><i style="background:#8BB8D8"></i>Leicht</span></div>' +
+      '<p class="note" style="margin:8px 0 0">' + (asl ? 'Ø Schlaf ' + esc(T.hm(asl)) + ' (' + sls.length + ' Nächte)' : '') + (avg(function (x) { return x.v; }) ? ' · Ø HRV ' + r0(avg(function (x) { return x.v; })) + ' ms' : '') + (avg(function (x) { return x.rh; }) ? ' · Ø Ruhepuls nachts ' + r0(avg(function (x) { return x.rh; })) + ' bpm' : '') + '</p>' +
+      '<table class="tbl"><thead><tr><th>Nacht auf</th><th>Schlaf</th><th>Score</th><th>HRV</th><th>Ruhepuls</th></tr></thead><tbody>' +
+      have.slice().reverse().slice(0, 14).map(function (r) { var b = T.bodyOf(P, r.day), sl = b.sleep, h2 = T.hrvStatus(P, r.day); return '<tr><td>' + esc(T.dayLabel(r.day)) + '</td><td>' + (sl ? esc(T.hm(sl.tot)) : '–') + '</td><td>' + (sl && sl.score != null ? sl.score : '–') + '</td><td>' + (h2 ? '<span style="color:' + hrvDot(h2.st) + '">●</span> ' + h2.v : '–') + '</td><td>' + ((b.nr && b.nr.hr) || (sl && sl.hrMin) || '–') + '</td></tr>'; }).join('') + '</tbody></table></section>';
+    var le = T.lateEat(model(), rows);
+    if (le.length >= 3) {
+      var bk = T.lateBuckets(le).filter(function (x) { return x.n; }), f = function (v) { return v === null ? '–' : r0(v); };
+      out += '<section class="card"><div class="eyebrow" style="margin-bottom:6px">Letzte Mahlzeit und Schlaf</div><p class="note" style="margin:0 0 8px">Schlaf der Nacht nach dem Essen, gruppiert nach der Uhrzeit der letzten Mahlzeit (ohne „Beim Training“). Mit wenigen Nächten ist das nur ein Hinweis, kein Beweis.</p>' +
+        '<table class="tbl"><thead><tr><th>Letzte Mahlzeit</th><th>Nächte</th><th>Score</th><th>Tief min</th><th>HRV</th></tr></thead><tbody>' + bk.map(function (b) { return '<tr><td>' + esc(b.label) + '</td><td>' + b.n + '</td><td>' + f(b.score) + '</td><td>' + f(b.deep) + '</td><td>' + f(b.hrv) + '</td></tr>'; }).join('') + '</tbody></table></section>';
+    }
+    return out;
+  }
+  /* Profil: Polar-Karte */
+  function polarCardHtml() {
+    if (!SB.ready()) return '';
+    var c = polCfg(), pp = S.profile.polar || {}, d = c.diag, on = polConnected();
+    var h = '<section class="card form" id="polarcard"><div class="full eyebrow">Polar-Uhr</div>';
+    h += '<p class="note full" style="margin:0">Schlaf, HRV und Tagespuls kommen über die Polar-Cloud (Flow) in die App. Bei Einheiten mit Pulsgurt wird der Puls des Gurts statt des Handgelenkpulses verwendet. Die Uhr muss dafür mit der Polar-Flow-App synchronisiert sein.</p>';
+    if (!on) {
+      h += S.auth ? '<button type="button" class="btn full" data-a="polconnect">Mit Polar verbinden</button>' : '<p class="note full">Zum Verbinden bitte oben anmelden.</p>';
+      if (c.err) h += '<p class="note full scanner-error">' + esc(c.err) + '</p>';
+    } else {
+      h += '<p class="full" style="margin:0"><b>Verbunden</b>' + (c.last ? ' · zuletzt abgerufen ' + new Date(c.last).toLocaleString('de-DE', { day: 'numeric', month: 'numeric', hour: '2-digit', minute: '2-digit' }) : '') + '</p>';
+      if (c.err) h += '<p class="note full scanner-error">' + esc(c.err) + '</p>';
+      h += '<button type="button" class="btn full" data-a="polsync">' + (polBusy ? 'Lade …' : 'Jetzt abrufen') + '</button>';
+      h += '<label class="f full" for="pol-rule">Puls in Einheiten<select id="pol-rule"><option value="auto"' + (!pp.rule || pp.rule === 'auto' ? ' selected' : '') + '>Gurt nutzen, wenn einer getragen wurde (empfohlen)</option><option value="always"' + (pp.rule === 'always' ? ' selected' : '') + '>Immer den Puls der Einheit nutzen</option><option value="off"' + (pp.rule === 'off' ? ' selected' : '') + '>Immer den Tagespuls der Uhr nutzen</option></select></label>';
+      var kn = pp.kn || 0;
+      h += '<label class="chk full"><input type="checkbox" id="pol-calib"' + (pp.calib === 'on' ? ' checked' : '') + '> Kalorienziel an meinen Puls anpassen</label><p class="note full" style="margin:0">' + (pp.k ? 'Nach ' + kn + ' Tagen ohne Training liegt dein Alltagsverbrauch laut Puls beim Faktor <b>' + de(pp.k, 2) + '</b> gegenüber der Standardschätzung. ' + (pp.calib === 'on' ? 'Dieser Faktor wird auf Grundumsatz mal Alltagsstufe angewendet (erlaubt: 0,70 bis 1,40).' : 'Eingeschaltet wird das Kalorienziel damit angepasst.') : 'Dafür braucht es mindestens 5 Tage ohne Training mit Pulsdaten (bisher ' + kn + ').') + '</p>';
+      if (d) h += '<details class="full"><summary class="note">Diagnose</summary><p class="note" style="margin:4px 0 0">Schlaf ' + d.sleep.ok + ' Tage, HRV ' + d.nr.ok + ', Aktivität ' + d.act.ok + ', Tagespuls ' + d.hr.ok + ', Einheiten ' + (d.ex && d.ex.ok ? 'ja' : 'keine') + '.' + ([].concat(d.sleep.err, d.nr.err, d.act.err, d.hr.err, (d.ex && d.ex.err) || []).slice(0, 4).map(function (x) { return ' Fehler ' + esc(String(x)); }).join('')) + '</p></details>';
+      h += '<button type="button" class="btn ghost full" data-a="poldisc">Verbindung trennen</button>';
+    }
+    return h + '</section>';
+  }
+
   function viewHeute() {
     var m = model(), rows = T.analyze(m, cur, T.addDays(cur, 1)), r = rows[0], t = r.t, st = r.st, nx = rows[1];
     var rem = t.c - r0(st.c), a = T.ampel(st), isToday = cur === T.today();
@@ -693,6 +862,7 @@
       '<div class="sub">' + (rem >= 0 ? 'Noch ' + rem + ' g offen' : 'Ziel um ' + (-rem) + ' g überschritten') + '</div>' +
       '<div class="meta"><span>Ziel <b>' + t.kcal + ' kcal</b></span><span>Alltag <b>' + t.base + '</b></span><span>Training <b>' + t.trainKcal + '</b></span><span>Gegessen <b>' + r0(st.k) + '</b></span></div></section>';
     if (t.note) h += '<div class="alert">' + esc(t.note) + '</div>';
+    h += bodyCardHtml(cur);
     var fibNeed = Math.max(30, r0(14 * t.kcal / 1000));
     h += '<section class="card">' + macroRow('Kohlenhydrate', st.c, t.c, 'var(--carb)') + macroRow('Eiweiß', st.p, t.p, 'var(--prot)') + macroRow('Fett', st.f, t.f, 'var(--fat)') + macroRow('Ballaststoffe', st.fi, fibNeed, 'var(--accent)') +
       '<p class="note" style="margin:6px 0 0">Ballaststoffe: ' + r0(st.fi) + ' g gegessen, Richtwert ' + fibNeed + ' g (mindestens 30 g, bei hohem Kalorienziel 14 g je 1000 kcal). ' + (st.fi >= fibNeed ? 'Erreicht.' : 'Noch ' + (fibNeed - r0(st.fi)) + ' g offen.') + ' Vor und während harten Einheiten lieber wenig Ballaststoffe, dafür mehr über den Tag verteilt.</p></section>';
@@ -1090,7 +1260,7 @@
     var h = '<div class="top"><div><div class="brand">Auswertung</div><div class="date">Letzte ' + range + ' Tage</div></div></div>' + bannerHtml();
     h += '<div class="seg" role="group" aria-label="Zeitraum">' + RANGES.map(function (x) { return '<button data-a="range" data-n="' + x[0] + '" aria-pressed="' + (range === x[0]) + '">' + x[1] + '</button>'; }).join('') + '</div>';
     if (P.empty) h += '<div class="card empty">In diesem Zeitraum gibt es noch keine Essenseinträge.</div>'; else h += P.tiles;
-    h += trendCard(rows) + weightCard(from, to);
+    h += trendCard(rows) + weightCard(from, to) + bodyEvalHtml(rows);
     if (!P.empty) h += P.veg + P.weeks;
     var xdays = Math.round((T.parseDay(xTo) - T.parseDay(xFrom)) / 86400000) + 1;
     h += '<section class="card form"><div class="full eyebrow">Export für KI-Analyse</div>' +
@@ -1170,6 +1340,7 @@
       '<p class="note full" style="margin:0">Der Mahlzeitenplan hält sich an diese Zeiten. Einheiten vor dem Training legt er auf eine passende Mahlzeit (auch den Snack), statt eine zusätzliche einzuschieben. In der Essenspause (zum Beispiel Unterricht) schlägt er nichts vor. Das Feld leer lassen schaltet die Pause aus.</p></section>';
 
     h += macroCardHtml(p, pctNow, autoRest);
+    h += polarCardHtml();
     h += sharedHtml();
 
     h += '<section class="card form"><div class="full eyebrow">intervals.icu</div>'+
@@ -1576,7 +1747,7 @@
   }
 
   /* ---------- Mahlzeit auf mehrere Uhrzeiten aufteilen (v29), Fenster hinter den drei Punkten ---------- */
-  var APP_VERSION = 40;
+  var APP_VERSION = 41;
   var SPLIT_KEYS = ['frueh', 'mittag', 'abend', 'snack'], SPLIT_MT = { frueh: 'b', mittag: 'l', abend: 'd', snack: 's' };
   var SPLIT_PRE = { 2: [[50, 50], [60, 40], [70, 30], [30, 70]], 3: [[34, 33, 33], [50, 25, 25], [25, 50, 25], [40, 30, 30]], 4: [[25, 25, 25, 25], [40, 20, 20, 20]] };
   var mo = null, lastSplit = null;
@@ -2143,6 +2314,10 @@
       else { var pp = cl(Math.round(400 * tn.p / tn.kcal), 5, 45), ff = cl(Math.round(900 * tn.f / tn.kcal), 10, 55); if (pp + ff > 85) ff = 85 - pp; Pm.macroPct = { p: pp, f: ff }; Pm.macroMode = 'pct'; }
       S.profileU = Date.now(); save(); render(); return;
     }
+    if (a === 'bodytog') { bodyOpen = !bodyOpen; render(); return; }
+    if (a === 'polconnect') { polStart(); return; }
+    if (a === 'polsync') { polSync(true); return; }
+    if (a === 'poldisc') { if (!confirm('Polar trennen? Bereits geladene Schlaf- und HRV-Werte bleiben erhalten.')) return; POL.call('disconnect').catch(function () {}).then(function () { polCfg().on = false; polCfg().last = 0; persist(); render(); flash('Polar getrennt.'); }); return; }
     if (a === 'shpull') { flash('Lade gemeinsame Lebensmittel …'); pullShared(true).then(function (n) { flash(SH.err ? 'Nicht möglich: ' + SH.err : n ? n + ' neue Lebensmittel geladen.' : 'Schon auf dem neuesten Stand.'); }); return; }
     if (a === 'offsearch') {
       var term = q.trim(); if (term.length < 3) return;
@@ -2409,6 +2584,8 @@
     if (id === 'i-id') { S.cfg.iid = v; persist(); return; }
     if (id === 'i-key') { S.cfg.ikey = v; persist(); return; }
     if (MT_IDS[id]) { if (!P.mt) P.mt = {}; if (v) P.mt[MT_IDS[id]] = v; else delete P.mt[MT_IDS[id]]; S.profileU = Date.now(); save(); render(); return; }
+    if (id === 'pol-rule') { polProf().rule = el.value; S.profileU = Date.now(); polRecalc(hrLoad()); save(); render(); return; }
+    if (id === 'pol-calib') { polProf().calib = el.checked ? 'on' : 'off'; S.profileU = Date.now(); save(); render(); return; }
     if (id === 'sh-on') { S.cfg.shareFoods = el.checked; if (el.checked) { delete S.cfg.shLast; S.cfg.shErrT = 0; } save(); render(); return; }
     if (id.indexOf('p-gk-') === 0) {
       var gv = Number(String(document.getElementById('p-gk-p').value).replace(',', '.')), gf = Number(String(document.getElementById('p-gk-f').value).replace(',', '.')), GL = T.GKG_LIM;
@@ -2472,7 +2649,7 @@
     if (document.visibilityState !== 'visible') return;
     var now = T.today();
     if (now !== lastToday) { if (cur === lastToday) cur = now; lastToday = now; ctx = null; render(); }
-    maybeAuto();
+    maybeAuto(); polAuto();
     pullShared().then(function (n) { var rs = document.getElementById('res'); if (n && rs) rs.innerHTML = resultsHtml(); });
   });
   function maybeAuto() {
@@ -2484,6 +2661,7 @@
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(function () {});
   render();
   maybeAuto();
+  polReturn(); polAuto();
   if (TOUR_AUTO) setTimeout(function () { tourStart('', true); }, 500);
   pullShared().then(function (n) { var rs = document.getElementById('res'); if (n && rs) rs.innerHTML = resultsHtml(); });
   if (S.cfg.grpN) { var gN = S.cfg.grpN; delete S.cfg.grpN; persist(); flash('Gemüse und Obst bei ' + gN + ' vorhandenen Einträgen erkannt (zum Beispiel TK-Spinat).'); }

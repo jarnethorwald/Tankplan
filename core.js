@@ -271,7 +271,8 @@
     var w = p.w;
     var pal = PAL[lvl] || PAL[3];
     var energyFactor = p.goal === 'lose' ? 0.85 : p.goal === 'gain' ? 1.1 : 1;
-    var kcal = (bmr(p) * pal + trainKcal) * energyFactor;
+    var kf = polarK(p);
+    var kcal = (bmr(p) * pal * kf + trainKcal) * energyFactor;
     var mp = macroPct(p), mg = macroGkg(p);
     if (mg && w) {
       var gp = mg.p * w, gf = mg.f * w, kg0 = Math.max(1200, r0(kcal, 0), 4 * gp + 9 * gf), gc = Math.max(0, (kg0 - 4 * gp - 9 * gf) / 4);
@@ -1651,6 +1652,146 @@
 
 
   /* ---------- Export für KI-Analyse (Markdown, enthält den Auftrag an die KI) ---------- */
+  /* ---------- Körperdaten (Polar): Schlaf, HRV, Puls, Energie ---------- */
+  var HRV_MIN_N = 5;
+  function polarCfg(p) { return (p && p.polar) || {}; }
+  function polarK(p) { var k = +polarCfg(p).k; return polarCfg(p).calib === 'on' && k >= 0.7 && k <= 1.4 ? k : 1; }
+  function bodyOf(p, day) { return (p && p.body && p.body[day]) || null; }
+  function clockOf(s) { var m = /T(\d{2}):(\d{2})/.exec(String(s || '')); return m ? m[1] + ':' + m[2] : ''; }
+  function sleepCompact(s) {
+    if (!s) return null;
+    var m = function (v) { return v === null || v === undefined ? null : Math.round(v / 60); };
+    var d = m(s.deep) || 0, r = m(s.rem) || 0, l = m(s.light) || 0;
+    return { st: clockOf(s.start), en: clockOf(s.end), tot: d + r + l, deep: d, rem: r, light: l, intr: m(s.intr) || 0, score: s.score, charge: s.charge, cont: s.cont, goal: s.goal ? Math.round(s.goal / 60) : null, dur: s.sc && s.sc.dur, sol: s.sc && s.sc.sol, reg: s.sc && s.sc.reg, hrMin: s.hrMin, hrAvg: s.hrAvg, cyc: s.cycles };
+  }
+  function hm(min) { min = Math.max(0, Math.round(min)); return Math.floor(min / 60) + ' h ' + pad(min % 60) + ' min'; }
+  function sleepLabel(sl) {
+    if (!sl) return '';
+    var sc = sl.score;
+    if (sc !== null && sc !== undefined) return sc >= 85 ? 'sehr gut' : sc >= 70 ? 'gut' : sc >= 55 ? 'mittel' : 'schwach';
+    return sl.tot >= 450 ? 'ausreichend lang' : sl.tot >= 360 ? 'eher kurz' : 'kurz';
+  }
+  function sleepNote(sl) {
+    if (!sl) return '';
+    var t = [], tot = sl.tot || 1;
+    t.push('Schlafdauer ' + hm(sl.tot) + (sl.goal ? ' bei einem Ziel von ' + hm(sl.goal) : ''));
+    if (sl.deep || sl.rem) t.push('Tiefschlaf ' + r0(100 * sl.deep / tot) + ' %, REM ' + r0(100 * sl.rem / tot) + ' %');
+    if (sl.intr >= 30) t.push('viel wach gelegen (' + sl.intr + ' min)');
+    return t.join(' · ');
+  }
+  /* HRV im Vergleich zum eigenen Schnitt der letzten 28 Tage vor dem Tag */
+  function hrvStatus(p, day) {
+    var b = bodyOf(p, day), v = b && b.nr && b.nr.hrv;
+    if (v === null || v === undefined) return null;
+    var xs = [];
+    for (var i = 1; i <= 28; i++) { var o = bodyOf(p, addDays(day, -i)); if (o && o.nr && o.nr.hrv > 0) xs.push(o.nr.hrv); }
+    var res = { v: Math.round(v), n: xs.length, st: 'unklar', base: null, sd: null, text: '' };
+    if (xs.length < HRV_MIN_N) { res.text = 'Noch zu wenige Nächte für einen persönlichen Vergleich (' + xs.length + ' von ' + HRV_MIN_N + ').'; return res; }
+    var mean = xs.reduce(function (a, c) { return a + c; }, 0) / xs.length;
+    var sd = Math.sqrt(xs.reduce(function (a, c) { return a + (c - mean) * (c - mean); }, 0) / xs.length);
+    sd = Math.max(sd, mean * 0.05);
+    var z = (v - mean) / sd;
+    res.base = Math.round(mean); res.sd = Math.round(sd);
+    res.st = z < -0.75 ? 'low' : z > 0.75 ? 'high' : 'ok';
+    res.text = res.st === 'low' ? 'Unter deinem üblichen Bereich (' + r0(mean - 0.75 * sd) + ' bis ' + r0(mean + 0.75 * sd) + ' ms). Der Körper ist gerade stärker belastet, zum Beispiel durch Training, Schlafmangel, Stress oder Infekt. Heute lieber locker und gut essen.'
+      : res.st === 'high' ? 'Über deinem üblichen Bereich (' + r0(mean - 0.75 * sd) + ' bis ' + r0(mean + 0.75 * sd) + ' ms). Gute Erholung, wenn du dich auch fit fühlst.'
+      : 'Im üblichen Bereich (' + r0(mean - 0.75 * sd) + ' bis ' + r0(mean + 0.75 * sd) + ' ms). Normale Erholung.';
+    return res;
+  }
+  /* Energie aus dem Tagespuls. bins: [[minute, bpm]], exs: Einheiten mit Pulsgurt-Info.
+     Innerhalb von Einheiten mit Pulsgurt zählt der Puls der Einheit statt des Handgelenkpulses. */
+  function keytel(p, hr) {
+    var w = p.w || 70, a = p.a || 30, e = p.sex === 'm' ? -55.0969 + 0.6309 * hr + 0.1988 * w + 0.2017 * a : -20.4022 + 0.4472 * hr - 0.1263 * w + 0.074 * a;
+    return Math.max(0, e / 4.184);
+  }
+  function hrEnergy(p, day, bins, exs, rhr, mode) {
+    mode = mode || 'auto';
+    var base = bmr(p) / 1440, rest = rhr > 30 ? rhr : 60, thr = rest + 20;
+    var arr = [], sb = []; for (var i = 0; i < 288; i++) { arr.push(null); sb.push(false); }
+    (bins || []).forEach(function (q) { var k = Math.floor(q[0] / 5); if (k >= 0 && k < 288) arr[k] = q[1]; });
+    var strapMin = 0, used = 0;
+    (exs || []).forEach(function (x) {
+      if (!x || !x.start || x.start.slice(0, 10) !== day) return;
+      var useIt = mode === 'always' ? (x.bins && x.bins.length) : mode === 'off' ? false : x.strap && x.bins && x.bins.length;
+      if (!useIt) return;
+      var s0 = tmin(x.start.slice(11, 16)), n = Math.ceil((x.dur || x.bins.length * 300) / 300);
+      for (var j = 0; j < n; j++) {
+        var k = Math.floor((s0 + j * 5) / 5); if (k < 0 || k >= 288) continue;
+        if (x.bins[j] !== null && x.bins[j] !== undefined) { arr[k] = x.bins[j]; sb[k] = true; strapMin += 5; }
+      }
+      used++;
+    });
+    var kc = 0, have = 0;
+    for (var m = 0; m < 288; m++) {
+      var hr = arr[m];
+      if (hr === null) { kc += base * 5; continue; }
+      have++;
+      /* Keytel gilt für Belastung; im Alltag überschätzt es, darum nur der Anteil über der Schwelle und gedämpft (Gurt: voll) */
+      kc += 5 * (base + (hr > thr ? Math.max(0, keytel(p, hr) - keytel(p, thr)) * (sb[m] ? 1 : 0.8) : 0));
+    }
+    return { kcal: Math.round(kc), cover: Math.round(100 * have / 288), strapMin: strapMin, strapN: used, rhr: Math.round(rest) };
+  }
+  function medianOf(a) { a = a.slice().sort(function (x, y) { return x - y; }); var n = a.length; return n ? (n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2) : null; }
+  /* Faktor aus Tagen ohne Training: Polar-Tagesenergie geteilt durch Grundumsatz mal Aktivitätsstufe */
+  function polarCalib(model) {
+    var p = model.profile, xs = [];
+    Object.keys(p.body || {}).forEach(function (d) {
+      var b = p.body[d]; if (!b || !(b.kcalHr > 0) || b.cov < 70) return;
+      if (daySessions(model, d).length) return;
+      var lv = (p.lvls || {})[d], pal = PAL[lv] || PAL[3];
+      xs.push(b.kcalHr / (bmr(p) * pal));
+    });
+    return xs.length >= 5 ? { k: Math.round(medianOf(xs) * 100) / 100, n: xs.length } : { k: null, n: xs.length };
+  }
+  /* Spätes Essen und Schlaf: pro Tag letzte Mahlzeit, Schlaf der folgenden Nacht (Schlaf liegt unter dem Aufwachtag) */
+  function lateEat(model, rows) {
+    var p = model.profile, out = [];
+    rows.forEach(function (r) {
+      var nx = bodyOf(p, addDays(r.day, 1)), sl = nx && nx.sleep;
+      if (!sl || !r.groups || !r.n) return;
+      var tms = r.groups.filter(function (g) { return g.t !== null && g.kind !== 'during'; }).map(function (g) { return g.t; });
+      if (!tms.length) return;
+      var last = Math.max.apply(null, tms), late = 0;
+      r.meals.forEach(function (m) { var t = tmin(m.t); if (t !== null && t >= 1200) late += m.kcal; });
+      out.push({ day: r.day, last: last, late: Math.round(late), sl: sl, hrv: nx.nr ? nx.nr.hrv : null, rhr: (nx.nr && nx.nr.hr) || sl.hrMin || null, evenKcal: r0(r.st.k) });
+    });
+    return out;
+  }
+  function lateBuckets(list) {
+    var B = [['bis 19:00 Uhr', 0, 1140], ['19:00 bis 20:00 Uhr', 1140, 1200], ['20:00 bis 21:00 Uhr', 1200, 1260], ['nach 21:00 Uhr', 1260, 9999]];
+    return B.map(function (b) {
+      var xs = list.filter(function (x) { return x.last >= b[1] && x.last < b[2]; });
+      var av = function (f) { var v = xs.map(f).filter(function (z) { return z !== null && z !== undefined; }); return v.length ? v.reduce(function (a, c) { return a + c; }, 0) / v.length : null; };
+      return { label: b[0], n: xs.length, score: av(function (x) { return x.sl.score; }), deep: av(function (x) { return x.sl.deep; }), tot: av(function (x) { return x.sl.tot; }), hrv: av(function (x) { return x.hrv; }), rhr: av(function (x) { return x.rhr; }), intr: av(function (x) { return x.sl.intr; }) };
+    });
+  }
+  function bodyExport(model, rows, ln) {
+    var p = model.profile, any = rows.filter(function (r) { var b = bodyOf(p, r.day); return b && (b.sleep || b.nr || b.kcalHr || b.rhr); });
+    if (!any.length) return;
+    ln(); ln('## Körperdaten (Polar-Uhr)'); ln();
+    ln('Schlaf wird dem Tag des Aufwachens zugeordnet (Zeile 20.05. = Nacht auf den 20.05.). HRV = nächtlicher Durchschnitt in ms (RMSSD), Ruhepuls nachts in bpm. Die HRV-Einordnung vergleicht mit dem eigenen Schnitt der letzten 28 Tage. Energie aus Puls ist eine Schätzung aus dem Tagespuls (bei Einheiten mit Pulsgurt der Puls des Gurts).');
+    ln();
+    ln('| Datum | Schlaf gesamt | Ins Bett / Aufgestanden | Tief | REM | Wach | Schlafscore | HRV ms | HRV-Einordnung | Ruhepuls nachts | Tagesenergie aus Puls kcal | Schritte |');
+    ln('|---|---|---|---|---|---|---|---|---|---|---|---|');
+    any.forEach(function (r) {
+      var b = bodyOf(p, r.day), sl = b.sleep, h = hrvStatus(p, r.day);
+      ln('| ' + r.day + ' | ' + (sl ? hm(sl.tot) : '') + ' | ' + (sl ? sl.st + ' / ' + sl.en : '') + ' | ' + (sl ? sl.deep + ' min' : '') + ' | ' + (sl ? sl.rem + ' min' : '') + ' | ' + (sl ? sl.intr + ' min' : '') + ' | ' + (sl && sl.score !== null && sl.score !== undefined ? sl.score : '') + ' | ' + (h ? h.v : '') + ' | ' + (h ? ({ low: 'niedrig', ok: 'normal', high: 'hoch', unklar: 'zu wenig Daten' }[h.st]) : '') + ' | ' + ((b.nr && b.nr.hr) || (sl && sl.hrMin) || '') + ' | ' + (b.kcalHr ? b.kcalHr + (b.cov < 70 ? ' (nur ' + b.cov + ' % Pulsdaten)' : '') : '') + ' | ' + (b.steps || '') + ' |');
+    });
+    var le = lateEat(model, rows);
+    if (le.length) {
+      ln(); ln('### Abendessen und Schlaf der folgenden Nacht'); ln();
+      ln('| Datum | Letzte Mahlzeit | kcal ab 20:00 Uhr | Schlafdauer | Tiefschlaf min | Wach min | Schlafscore | HRV ms | Ruhepuls nachts |');
+      ln('|---|---|---|---|---|---|---|---|---|');
+      le.forEach(function (x) { ln('| ' + x.day + ' | ' + tfmt(x.last) + ' Uhr | ' + x.late + ' | ' + hm(x.sl.tot) + ' | ' + x.sl.deep + ' | ' + x.sl.intr + ' | ' + (x.sl.score === null || x.sl.score === undefined ? '' : x.sl.score) + ' | ' + (x.hrv || '') + ' | ' + (x.rhr || '') + ' |'); });
+      ln();
+      ln('Durchschnitt nach Uhrzeit der letzten Mahlzeit (nur Gruppen mit Daten, wenige Nächte sind kein Beweis):'); ln();
+      ln('| Letzte Mahlzeit | Nächte | Schlafscore | Tiefschlaf min | Schlafdauer | Wach min | HRV ms | Ruhepuls nachts |');
+      ln('|---|---|---|---|---|---|---|---|');
+      var f = function (v, d) { return v === null ? '–' : de(v, d || 0); };
+      lateBuckets(le).forEach(function (b) { if (b.n) ln('| ' + b.label + ' | ' + b.n + ' | ' + f(b.score) + ' | ' + f(b.deep) + ' | ' + (b.tot === null ? '–' : hm(b.tot)) + ' | ' + f(b.intr) + ' | ' + f(b.hrv) + ' | ' + f(b.rhr) + ' |'); });
+    }
+  }
+
   var AI_PROMPT = [
     'Du bist ein erfahrener Sporternährungsberater für Ausdauersportler (Radsport). Unten findest du meine Tankplan-Daten für den genannten Zeitraum: Profil, Tagesziele, jedes Training und jede einzelne Mahlzeit mit Uhrzeit, Menge und Nährwerten.',
     '',
@@ -1669,6 +1810,7 @@
     '- Körpergewicht: Tageswerte schwanken durch Wasser, Verdauung und Glykogen leicht um 0,5 bis 1,5 kg. Aussagekräftig sind Trends über mehrere Tage. Fehlen Gewichtswerte, nicht raten.',
     '- Gemüse und Obst mit dem Zusatz „(gegart)“ wurden gekocht, gedünstet oder gebraten gegessen, alle anderen roh. Die Nährwerte sind die Angaben der Datenbank (je 100 g) und wurden dafür nicht umgerechnet. Berücksichtige bei Verträglichkeit und Timing rund ums Training, dass gegartes Gemüse meist leichter verdaulich ist als rohes.',
     '- Kommentare des Sportlers (Abschnitt „Kommentare“ und in den Tagesdetails) erklären oft Auffälligkeiten, zum Beispiel Schlaf, Krankheit, Wettkampf, Stress oder Besonderheiten beim Essen. Beziehe sie in deine Analyse ein, behandle sie aber als Selbstauskunft.',
+    '- Körperdaten (Abschnitt „Körperdaten (Polar-Uhr)“, falls vorhanden) stammen von der Polar-Uhr: Schlaf, nächtliche HRV, Ruhepuls und Energie aus dem Tagespuls. Prüfe, ob Essensmuster mit schlechterem Schlaf, niedriger HRV oder höherem Ruhepuls zusammenhängen, zum Beispiel späte oder große Abendmahlzeiten (Tabelle „Abendessen und Schlaf der folgenden Nacht“), ab welcher Uhrzeit sich der Schlaf verschlechtert, viel Zucker oder wenig Carbs am Abend, zu wenig Energie nach harten Einheiten. Zufall und andere Einflüsse (Training, Stress, Alkohol, Temperatur) sind bei wenigen Nächten wahrscheinlich, benenne die Unsicherheit.',
     '- Tage ohne Einträge sind vermutlich nicht dokumentiert und keine Fastentage. Frage nach, wenn dir Informationen fehlen.',
     '- Keine Diagnosen und keine medizinischen Aussagen. Bei gesundheitlichen Fragen verweise auf Ärztin oder Arzt.',
     '- Antworte auf Deutsch, klar gegliedert, und belege Aussagen mit konkreten Tagen und Zahlen aus den Daten.'
@@ -1744,6 +1886,7 @@
       var allw = wSorted(model.weights);
       ws.forEach(function (w) { ln('| ' + w.day + ' | ' + de(w.kg, 1) + ' | ' + de(wTrendAt(allw, w.day), 1) + ' |'); });
     }
+    bodyExport(model, rows, ln);
     var nts = notesInRange(p, from, to).reverse();
     if (nts.length) {
       ln();
@@ -1760,6 +1903,8 @@
       var dnote = noteOf(p, r.day);
       if (!r.n && !r.sess.length) { ln('Keine Einträge für diesen Tag.'); if (dnote) ln('- Kommentar des Sportlers: ' + dnote.replace(/\s*\n+\s*/g, ' / ')); return; }
       if (dnote) ln('- Kommentar des Sportlers: ' + dnote.replace(/\s*\n+\s*/g, ' / '));
+      var bd = bodyOf(p, r.day);
+      if (bd && (bd.sleep || bd.nr)) { var hv = hrvStatus(p, r.day); ln('- Letzte Nacht: ' + (bd.sleep ? 'Schlaf ' + hm(bd.sleep.tot) + ' (' + bd.sleep.st + ' bis ' + bd.sleep.en + ', Tief ' + bd.sleep.deep + ' min, REM ' + bd.sleep.rem + ' min, wach ' + bd.sleep.intr + ' min' + (bd.sleep.score != null ? ', Score ' + bd.sleep.score : '') + ')' : '') + (hv ? '; HRV ' + hv.v + ' ms (' + ({ low: 'niedrig', ok: 'normal', high: 'hoch', unklar: 'unklar' }[hv.st]) + ')' : '')); }
       ln('- Alltagsaktivität: ' + r.t.lvl + ' von 5 (' + LVL_NAME[r.t.lvl] + ')');
       ln('- Tagestyp: ' + r.t.dayType + '. Tagesziel: ' + r.t.kcal + ' kcal, ' + r.t.c + ' g Carbs (' + r.t.gkg + ' g/kg), ' + r.t.p + ' g Eiweiß, ' + r.t.f + ' g Fett');
       ln('- Gegessen: ' + r0(r.st.k) + ' kcal, ' + r0(r.st.c) + ' g Carbs, ' + r0(r.st.p) + ' g Eiweiß, ' + r0(r.st.f) + ' g Fett, ' + r0(r.st.fi) + ' g Ballaststoffe, Gemüse ' + r0(r.st.veg) + ' g, Obst ' + r0(r.st.fruit) + ' g' + (r.st.vegCook > 0 || r.st.fruitCook > 0 ? ' (davon gegart: Gemüse ' + r0(r.st.vegCook) + ' g, Obst ' + r0(r.st.fruitCook) + ' g)' : ''));
@@ -1824,7 +1969,7 @@
     isCommute: isCommute, bmr: bmr, mapType: mapType, lvFromLoad: lvFromLoad, intensityFromTss: intensityFromTss, parseWorkoutText: parseWorkoutText, zonesOf: zonesOf, macroPct: macroPct, macroGkg: macroGkg, GKG_LIM: GKG_LIM, guessGroup: guessGroup, ZONE_NAMES: ZONE_NAMES, ZONE_UPPER: ZONE_UPPER, sessInfo: sessInfo, daySessions: daySessions, target: target,
     parseLine: parseLine, dayStats: dayStats, ampel: ampel, analyze: analyze,
     DEF_MT: DEF_MT, KINDS: KINDS, tmin: tmin, tfmt: tfmt, hmText: hmText, trainWin: trainWin, guessKind: guessKind, mealPlan: mealPlan, matchMeals: matchMeals, slotKind: slotKind, slotInst: slotInst, slotLabel: slotLabel, relLabel: relLabel, fuelCheck: fuelCheck,
-    normSplits: normSplits, normPlanned: normPlanned, normRules: normRules, ruleLines: ruleLines, rulesPrompt: rulesPrompt, SHAKE_DEF: SHAKE_DEF, glucoseOf: glucoseOf, exportMd: exportMd, PAL: PAL, LVL_NAME: LVL_NAME, LVL_DESC: LVL_DESC, nowMinutes: nowMinutes, groupMeals: groupMeals, pieSvg: pieSvg, pieCaption: pieCaption, pieLegend: pieLegend, dayChartSvg: dayChartSvg, dayChartHtml: dayChartHtml, dayReview: dayReview, reviewHtml: reviewHtml, parseLabel: parseLabel,
+    normSplits: normSplits, normPlanned: normPlanned, normRules: normRules, ruleLines: ruleLines, rulesPrompt: rulesPrompt, SHAKE_DEF: SHAKE_DEF, glucoseOf: glucoseOf, exportMd: exportMd, polarK: polarK, bodyOf: bodyOf, sleepCompact: sleepCompact, sleepLabel: sleepLabel, sleepNote: sleepNote, hm: hm, hrvStatus: hrvStatus, hrEnergy: hrEnergy, polarCalib: polarCalib, lateEat: lateEat, lateBuckets: lateBuckets, PAL: PAL, LVL_NAME: LVL_NAME, LVL_DESC: LVL_DESC, nowMinutes: nowMinutes, groupMeals: groupMeals, pieSvg: pieSvg, pieCaption: pieCaption, pieLegend: pieLegend, dayChartSvg: dayChartSvg, dayChartHtml: dayChartHtml, dayReview: dayReview, reviewHtml: reviewHtml, parseLabel: parseLabel,
     noteOf: noteOf, notesInRange: notesInRange, reportHtml: reportHtml, reportParts: reportParts, METRICS: METRICS, trendChartSvg: trendChartSvg, trendTableHtml: trendTableHtml, trendDayHtml: trendDayHtml, wSorted: wSorted, weightStats: weightStats, weightChartSvg: weightChartSvg, wTrendAt: wTrendAt, dayListHtml: dayListHtml, toCsv: toCsv, chartSvg: chartSvg
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = API;
