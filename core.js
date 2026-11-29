@@ -1661,8 +1661,9 @@
   function sleepCompact(s) {
     if (!s) return null;
     var m = function (v) { return v === null || v === undefined ? null : Math.round(v / 60); };
-    var d = m(s.deep) || 0, r = m(s.rem) || 0, l = m(s.light) || 0;
-    return { st: clockOf(s.start), en: clockOf(s.end), tot: d + r + l, deep: d, rem: r, light: l, intr: m(s.intr) || 0, score: s.score, charge: s.charge, cont: s.cont, goal: s.goal ? Math.round(s.goal / 60) : null, dur: s.sc && s.sc.dur, sol: s.sc && s.sc.sol, reg: s.sc && s.sc.reg, hrMin: s.hrMin, hrAvg: s.hrAvg, cyc: s.cycles };
+    var d = m(s.deep) || 0, r = m(s.rem) || 0, l = m(s.light) || 0, st = clockOf(s.start), en = clockOf(s.end), bed = null;
+    if (st && en) { bed = tmin(en) - tmin(st); if (bed <= 0) bed += 1440; }
+    return { st: st, en: en, bed: bed, tot: d + r + l, deep: d, rem: r, light: l, intr: m(s.intr) || 0, score: s.score, charge: s.charge, cont: s.cont, goal: s.goal ? Math.round(s.goal / 60) : null, dur: s.sc && s.sc.dur, sol: s.sc && s.sc.sol, reg: s.sc && s.sc.reg, hrMin: s.hrMin, hrAvg: s.hrAvg, cyc: s.cycles, hs: s.hyp || null, hr5: s.hrs || null };
   }
   function hm(min) { min = Math.max(0, Math.round(min)); return Math.floor(min / 60) + ' h ' + pad(min % 60) + ' min'; }
   function sleepLabel(sl) {
@@ -1700,48 +1701,163 @@
   }
   /* Energie aus dem Tagespuls. bins: [[minute, bpm]], exs: Einheiten mit Pulsgurt-Info.
      Innerhalb von Einheiten mit Pulsgurt zählt der Puls der Einheit statt des Handgelenkpulses. */
+  /* Schlafphasen (5-Minuten-Raster ab Einschlafzeit: 0 wach, 1 REM, 2/3 leicht, 4 tief, 5 unbekannt) und Schlafpuls */
+  function sleepStats(sl) {
+    var r = {}, h = sl && sl.hs, i, n;
+    if (h) {
+      n = h.length; var c = [0, 0, 0, 0, 0, 0]; for (i = 0; i < n; i++) c[+h.charAt(i) || 0]++;
+      r.stage = { wake: c[0] * 5, rem: c[1] * 5, light: (c[2] + c[3]) * 5, deep: c[4] * 5, unk: c[5] * 5 };
+      i = 0; while (i < n && h.charAt(i) === '0') i++;
+      r.lat = i * 5;
+      var last = n - 1; while (last >= 0 && h.charAt(last) === '0') last--;
+      var runs = 0, inrun = false, k; for (k = i; k <= last; k++) { if (h.charAt(k) === '0') { if (!inrun) { runs++; inrun = true; } } else inrun = false; }
+      r.wakes = runs; r.wakeEnd = (n - 1 - last) * 5;
+      var fd = h.indexOf('4'); r.firstDeep = fd >= 0 ? fd * 5 : null;
+      var third = Math.ceil(n / 3), dd = 0, td = 0; for (k = 0; k < n; k++) if (h.charAt(k) === '4') { td++; if (k < third) dd++; }
+      r.deepEarly = td ? Math.round(100 * dd / td) : null;
+    }
+    var hs = sl && sl.hr5;
+    if (hs && hs.length) {
+      var v = hs.filter(function (x) { return x > 0; }), v2 = hs.slice(0, 24).filter(function (x) { return x > 0; });
+      var av = function (a) { return a.length ? Math.round(a.reduce(function (x, y) { return x + y; }, 0) / a.length) : null; };
+      r.hrAvg = av(v); r.hrMin = v.length ? Math.min.apply(null, v) : null; r.hr2 = av(v2);
+      var half = Math.floor(hs.length / 2); r.hrFirst = av(hs.slice(0, half).filter(function (x) { return x > 0; })); r.hrSecond = av(hs.slice(half).filter(function (x) { return x > 0; }));
+    }
+    return r;
+  }
+  /* Einschätzungen der App zum Schlaf: Liste {k, v, st: ok|warn|low|info, t} */
+  function sleepAssess(sl, p) {
+    if (!sl) return [];
+    var out = [], a = (p && p.a) || 30, rec = a < 18 ? [480, 600] : [420, 540], goal = sl.goal || rec[0], S = sleepStats(sl);
+    var bed = sl.bed || (sl.tot + sl.intr), eff = bed ? Math.round(100 * sl.tot / bed) : null, tot = sl.tot || 1;
+    var add = function (k, v, st, t) { out.push({ k: k, v: v, st: st, t: t }); };
+    add('Schlafzeit', hm(sl.tot), sl.tot >= Math.max(goal, rec[0]) ? 'ok' : sl.tot >= rec[0] - 60 ? 'warn' : 'low',
+      'Geschlafen ohne Wachphasen. Ziel ' + hm(goal) + ', empfohlen ' + (a < 18 ? 'für unter 18 Jahre 8 bis 10 Stunden' : 'für Erwachsene 7 bis 9 Stunden') + (sl.tot < goal ? '. Es fehlen ' + hm(goal - sl.tot) + '.' : '. Ziel erreicht.'));
+    if (bed) add('Zeit im Bett', hm(bed), 'info', 'Vom Einschlafen bis zum Aufwachen mit Wachphasen (' + sl.st + ' bis ' + sl.en + ' Uhr).');
+    if (eff !== null) add('Schlafeffizienz', eff + ' %', eff >= 90 ? 'ok' : eff >= 80 ? 'warn' : 'low', 'Anteil der Zeit im Bett, in der du wirklich geschlafen hast. Ab 85 % gilt als gut.');
+    add('Wachphasen', sl.intr + ' min' + (S.wakes > 0 ? ' in ' + S.wakes + ' Phasen' : ''), sl.intr <= 30 ? 'ok' : sl.intr <= 60 ? 'warn' : 'low', 'Wach zwischen Einschlafen und Aufwachen. Bis etwa 30 Minuten ist normal.');
+    if (S.lat !== undefined) add('Einschlafdauer', S.lat + ' min', S.lat <= 20 ? 'ok' : S.lat <= 40 ? 'warn' : 'low', 'Zeit bis zum ersten Schlaf laut Uhr. Bis 20 Minuten ist normal.');
+    var dp = Math.round(100 * sl.deep / tot), rp = Math.round(100 * sl.rem / tot), lp = 100 - dp - rp;
+    add('Tiefschlaf', sl.deep + ' min (' + dp + ' %)', dp >= 13 ? 'ok' : dp >= 8 ? 'warn' : 'low', 'Körperliche Erholung, wichtig nach hartem Training. Üblich sind 13 bis 23 % der Schlafzeit' + (S.firstDeep !== undefined && S.firstDeep !== null ? '; der erste Tiefschlaf kam nach ' + S.firstDeep + ' min' : '') + '.');
+    add('REM-Schlaf', sl.rem + ' min (' + rp + ' %)', rp >= 18 ? 'ok' : rp >= 12 ? 'warn' : 'low', 'Wichtig fürs Lernen und die geistige Erholung. Üblich sind 20 bis 25 %.');
+    add('Leichtschlaf', sl.light + ' min (' + lp + ' %)', 'info', 'Der Rest der Nacht, meist 45 bis 55 %.');
+    if (sl.score !== null && sl.score !== undefined) add('Polar-Schlafscore', sl.score + ' von 100 · ' + sleepLabel(sl), sl.score >= 70 ? 'ok' : sl.score >= 55 ? 'warn' : 'low', 'Fasst Menge und Qualität des Schlafs zusammen (Polar).');
+    if (sl.charge !== null && sl.charge !== undefined) add('Schlaf im Vergleich zu sonst', ({ 1: 'weit unter deinem Üblichen', 2: 'unter deinem Üblichen', 3: 'wie üblich', 4: 'über deinem Üblichen', 5: 'weit über deinem Üblichen' }[Math.round(sl.charge)] || 'Stufe ' + sl.charge), sl.charge >= 3 ? 'ok' : sl.charge >= 2 ? 'warn' : 'low', 'Polar vergleicht mit deinen letzten 28 Nächten (Sleep Charge).');
+    if (sl.dur != null) add('Polar-Teilnote Dauer', r0(sl.dur) + ' von 100', sl.dur >= 70 ? 'ok' : sl.dur >= 45 ? 'warn' : 'low', 'Wie gut die Schlafmenge ausfiel.');
+    if (sl.sol != null) add('Polar-Teilnote Ruhe', r0(sl.sol) + ' von 100', sl.sol >= 70 ? 'ok' : sl.sol >= 45 ? 'warn' : 'low', 'Durchschnitt aus langen Wachphasen, Kontinuität und Schlafmenge.');
+    if (sl.reg != null) add('Polar-Teilnote Erholung', r0(sl.reg) + ' von 100', sl.reg >= 70 ? 'ok' : sl.reg >= 45 ? 'warn' : 'low', 'Durchschnitt aus REM- und Tiefschlaf.');
+    if (sl.cont != null) add('Kontinuität', de(sl.cont, 1) + ' von 5', sl.cont >= 3.5 ? 'ok' : sl.cont >= 2.5 ? 'warn' : 'low', '5 bedeutet ununterbrochener Schlaf.');
+    if (S.hrMin != null) add('Tiefster Schlafpuls', S.hrMin + ' bpm', 'info', 'Niedrigster 5-Minuten-Schnitt im Schlaf, Richtwert für deinen Ruhepuls. Ø im Schlaf ' + S.hrAvg + ' bpm' + (S.hr2 ? ', in den ersten 2 Stunden ' + S.hr2 + ' bpm' : '') + '.');
+    return out;
+  }
+  /* Erholung: Polar Nightly Recharge (Status 1 bis 6, ANS-Charge -10 bis +10) und ein eigener, offen berechneter Wert 0 bis 100 */
+  var RC_LABEL = { 1: 'sehr schlecht', 2: 'schlecht', 3: 'eingeschränkt', 4: 'in Ordnung', 5: 'gut', 6: 'sehr gut' };
+  var ANS_LABEL = { 1: 'weit unter üblich', 2: 'unter üblich', 3: 'üblich', 4: 'über üblich', 5: 'weit über üblich' };
+  function rechargeInfo(nr) {
+    if (!nr || (nr.status == null && nr.ans == null)) return null;
+    var s = nr.status != null ? Math.round(nr.status) : null;
+    return { s: s, label: s ? RC_LABEL[s] || '' : '', st: s === null ? 'info' : s >= 5 ? 'ok' : s >= 3 ? 'warn' : 'low', ans: nr.ans != null ? Math.round(nr.ans * 10) / 10 : null, ansLabel: nr.ansStatus ? ANS_LABEL[Math.round(nr.ansStatus)] || '' : '' };
+  }
+  function restVal(b) { if (!b) return null; var st = b.sleep ? sleepStats(b.sleep) : {}; return st.hrMin || (b.sleep && b.sleep.hrMin) || (b.nr && b.nr.hr) || null; }
+  function baseOf(p, day, get) {
+    var xs = [], i, v;
+    for (i = 1; i <= 28; i++) { v = get(bodyOf(p, addDays(day, -i))); if (v > 0) xs.push(v); }
+    if (xs.length < HRV_MIN_N) return null;
+    var m = xs.reduce(function (a, c) { return a + c; }, 0) / xs.length, sd = Math.sqrt(xs.reduce(function (a, c) { return a + (c - m) * (c - m); }, 0) / xs.length);
+    return { m: m, sd: Math.max(sd, m * 0.04), n: xs.length };
+  }
+  function recStat(s) { return s >= 67 ? 'ok' : s >= 34 ? 'warn' : 'low'; }
+  function recoveryOf(model, day, noCtx) {
+    var p = model.profile, b = bodyOf(p, day); if (!b) return null;
+    var parts = [], zs = function (z) { return Math.max(0, Math.min(100, Math.round(50 + 22 * z))); }, bs, z;
+    var hv = b.nr && b.nr.hrv;
+    if (hv > 0 && (bs = baseOf(p, day, function (o) { return o && o.nr && o.nr.hrv; }))) { z = (hv - bs.m) / bs.sd; parts.push({ k: 'HRV', w: 0.4, s: zs(z), v: Math.round(hv) + ' ms', t: 'Nacht-HRV gegen deinen Schnitt der letzten Nächte (' + Math.round(bs.m) + ' ms, ' + bs.n + ' Nächte). Höher als üblich zählt positiv. Größtes Gewicht (40 %).' }); }
+    var rv = restVal(b);
+    if (rv > 0 && (bs = baseOf(p, day, restVal))) { z = (bs.m - rv) / bs.sd; parts.push({ k: 'Ruhepuls', w: 0.25, s: zs(z), v: Math.round(rv) + ' bpm', t: 'Tiefster Schlafpuls gegen deinen Schnitt (' + Math.round(bs.m) + ' bpm). Niedriger als üblich zählt positiv. Gewicht 25 %.' }); }
+    var sl = b.sleep;
+    if (sl && sl.tot > 0) {
+      var need = Math.max(sl.goal || 480, 420), dur = Math.min(100, Math.round(100 * sl.tot / need)), sc = sl.score != null ? Math.round(0.5 * sl.score + 0.5 * dur) : dur;
+      parts.push({ k: 'Schlaf', w: 0.25, s: sc, v: hm(sl.tot), t: 'Mischung aus Polar-Schlafscore' + (sl.score != null ? ' (' + sl.score + ')' : ' (nicht vorhanden)') + ' und Schlafzeit gegen dein Ziel (' + hm(need) + '). Gewicht 25 %.' });
+    }
+    var br = b.nr && b.nr.breath;
+    if (br > 0 && (bs = baseOf(p, day, function (o) { return o && o.nr && o.nr.breath; }))) { z = (bs.m - br) / bs.sd; parts.push({ k: 'Atmung', w: 0.1, s: zs(z), v: de(br, 1) + ' /min', t: 'Atemfrequenz im Schlaf gegen deinen Schnitt (' + de(bs.m, 1) + ' /min). Deutlich höher als üblich kann auf Belastung oder Infekt hindeuten. Gewicht 10 %.' }); }
+    var hasPhys = parts.some(function (x) { return x.k === 'HRV' || x.k === 'Ruhepuls'; });
+    if (parts.length < 2 || !hasPhys) return { score: null, parts: parts, text: 'Noch zu wenige Nächte für den persönlichen Vergleich (mindestens ' + HRV_MIN_N + ' mit HRV oder Ruhepuls).' };
+    var ws = 0, sm = 0; parts.forEach(function (x) { ws += x.w; sm += x.w * x.s; });
+    var score = Math.round(sm / ws), res = { score: score, st: recStat(score), label: score >= 67 ? 'gut erholt' : score >= 34 ? 'mittel' : 'wenig erholt', parts: parts };
+    if (!noCtx) {
+      var r = analyze(model, addDays(day, -1), addDays(day, -1))[0];
+      if (r && (r.n || r.trainMin)) res.ctx = { tm: r.trainMin, k: r0(r.st.k), kt: r.t.kcal, c: r0(r.st.c), ct: r.t.c, n: r.n };
+    }
+    return res;
+  }
+  function hrMaxOf(p) { var m = +(p && p.hrmax); return m > 120 && m < 230 ? m : Math.round(208 - 0.7 * ((p && p.a) || 30)); }
+  function hrStats(p, arr) {
+    var v = [], mx = hrMaxOf(p), z = [0, 0, 0, 0, 0, 0], ev = [];
+    (arr || []).forEach(function (h, i) { if (h === null || h === undefined) return; v.push(h); var f = h / mx, k = f < 0.5 ? 0 : f < 0.6 ? 1 : f < 0.7 ? 2 : f < 0.8 ? 3 : f < 0.9 ? 4 : 5; z[k] += 5; if (i >= 240 && i < 276) ev.push(h); });
+    if (!v.length) return null;
+    var so = v.slice().sort(function (a, b) { return a - b; }), av = function (a) { return a.length ? Math.round(a.reduce(function (x, y) { return x + y; }, 0) / a.length) : null; };
+    return { avg: av(v), max: so[so.length - 1], lo: so[Math.floor(so.length * 0.05)], ev: av(ev), z: z, n: v.length * 5, mx: mx };
+  }
   function keytel(p, hr) {
     var w = p.w || 70, a = p.a || 30, e = p.sex === 'm' ? -55.0969 + 0.6309 * hr + 0.1988 * w + 0.2017 * a : -20.4022 + 0.4472 * hr - 0.1263 * w + 0.074 * a;
     return Math.max(0, e / 4.184);
   }
-  function hrEnergy(p, day, bins, exs, rhr, mode) {
+  /* Schritte pro Minute in Einheiten, damit sie nicht doppelt zählen (Rad: keine Schritte) */
+  function exStepRate(sport) { return /run|jog|lauf/i.test(sport || '') ? 165 : /walk|hik|wander|geh/i.test(sport || '') ? 110 : 0; }
+  function hrEnergy(p, day, bins, exs, rhr, mode, steps) {
     mode = mode || 'auto';
     var base = bmr(p) / 1440, rest = rhr > 30 ? rhr : 60, thr = rest + 20;
-    var arr = [], sb = []; for (var i = 0; i < 288; i++) { arr.push(null); sb.push(false); }
+    var arr = [], sb = [], exm = []; for (var i = 0; i < 288; i++) { arr.push(null); sb.push(false); exm.push(false); }
     (bins || []).forEach(function (q) { var k = Math.floor(q[0] / 5); if (k >= 0 && k < 288) arr[k] = q[1]; });
-    var strapMin = 0, used = 0;
+    var strapMin = 0, used = 0, exSteps = 0;
     (exs || []).forEach(function (x) {
       if (!x || !x.start || x.start.slice(0, 10) !== day) return;
+      var s0 = tmin(x.start.slice(11, 16)), n = Math.ceil((x.dur || (x.bins ? x.bins.length * 300 : 0)) / 300);
+      for (var j = 0; j < n; j++) { var k0 = Math.floor((s0 + j * 5) / 5); if (k0 >= 0 && k0 < 288) exm[k0] = true; }
+      exSteps += (n * 5) * exStepRate(x.sport);
       var useIt = mode === 'always' ? (x.bins && x.bins.length) : mode === 'off' ? false : x.strap && x.bins && x.bins.length;
       if (!useIt) return;
-      var s0 = tmin(x.start.slice(11, 16)), n = Math.ceil((x.dur || x.bins.length * 300) / 300);
-      for (var j = 0; j < n; j++) {
-        var k = Math.floor((s0 + j * 5) / 5); if (k < 0 || k >= 288) continue;
-        if (x.bins[j] !== null && x.bins[j] !== undefined) { arr[k] = x.bins[j]; sb[k] = true; strapMin += 5; }
+      for (var j2 = 0; j2 < n; j2++) {
+        var k = Math.floor((s0 + j2 * 5) / 5); if (k < 0 || k >= 288) continue;
+        if (x.bins[j2] !== null && x.bins[j2] !== undefined) { arr[k] = x.bins[j2]; sb[k] = true; strapMin += 5; }
       }
       used++;
     });
-    var kc = 0, have = 0;
+    var kc = 0, have = 0, kEx = 0, exMin = 0, exOver = 0;
     for (var m = 0; m < 288; m++) {
-      var hr = arr[m];
-      if (hr === null) { kc += base * 5; continue; }
-      have++;
-      /* Keytel gilt für Belastung; im Alltag überschätzt es, darum nur der Anteil über der Schwelle und gedämpft (Gurt: voll) */
-      kc += 5 * (base + (hr > thr ? Math.max(0, keytel(p, hr) - keytel(p, thr)) * (sb[m] ? 1 : 0.8) : 0));
+      var hr = arr[m], add;
+      if (hr === null) add = base * 5;
+      else {
+        have++;
+        /* Keytel gilt für Belastung; im Alltag überschätzt es, darum nur der Anteil über der Schwelle und gedämpft (Gurt: voll) */
+        var over = hr > thr ? Math.max(0, keytel(p, hr) - keytel(p, thr)) * (sb[m] ? 1 : 0.8) : 0;
+        add = 5 * (base + over);
+        if (!exm[m]) exOver += 5 * over;
+      }
+      kc += add;
+      if (exm[m]) { kEx += add; exMin += 5; }
     }
-    return { kcal: Math.round(kc), cover: Math.round(100 * have / 288), strapMin: strapMin, strapN: used, rhr: Math.round(rest) };
+    /* Schritte: Gehenergie netto etwa 0,5 kcal je kg und km. Was der Puls außerhalb von Einheiten schon über der Schwelle erfasst hat, wird abgezogen (keine Doppelzählung). */
+    var stepKcal = 0, walk = 0, sOut = Math.max(0, (+steps || 0) - exSteps);
+    if (sOut > 0) {
+      walk = sOut * ((p.h || 175) * 0.415 / 100) / 1000 * 0.5 * (p.w || 70);
+      stepKcal = Math.max(0, walk - exOver);
+      kc += stepKcal;
+    }
+    return { kcal: Math.round(kc), cover: Math.round(100 * have / 288), strapMin: strapMin, strapN: used, rhr: Math.round(rest), arr: arr, sb: sb, exm: exm, exKcal: Math.round(kEx), exMin: exMin, stepKcal: Math.round(stepKcal), walk: Math.round(walk), steps: Math.round(sOut) };
   }
   function medianOf(a) { a = a.slice().sort(function (x, y) { return x - y; }); var n = a.length; return n ? (n % 2 ? a[(n - 1) / 2] : (a[n / 2 - 1] + a[n / 2]) / 2) : null; }
-  /* Faktor aus Tagen ohne Training: Polar-Tagesenergie geteilt durch Grundumsatz mal Aktivitätsstufe */
+  /* Faktor aus dem Alltag außerhalb von Einheiten: Polar-Energie ohne Einheit geteilt durch Grundumsatz mal Aktivitätsstufe (auch an Trainingstagen, mindestens 3 Tage) */
   function polarCalib(model) {
     var p = model.profile, xs = [];
     Object.keys(p.body || {}).forEach(function (d) {
-      var b = p.body[d]; if (!b || !(b.kcalHr > 0) || b.cov < 70) return;
-      if (daySessions(model, d).length) return;
-      var lv = (p.lvls || {})[d], pal = PAL[lv] || PAL[3];
-      xs.push(b.kcalHr / (bmr(p) * pal));
+      var b = p.body[d]; if (!b || !(b.kcalHr > 0) || b.cov < 70 || d === model.today) return;
+      var exMin = b.exMin || 0; if (b.exKcal === undefined || exMin > 360) return;
+      var lv = (p.lvls || {})[d], pal = PAL[lv] || PAL[3], exp = bmr(p) * pal * (1 - exMin / 1440);
+      if (exp > 0) xs.push((b.kcalHr - b.exKcal) / exp);
     });
-    return xs.length >= 5 ? { k: Math.round(medianOf(xs) * 100) / 100, n: xs.length } : { k: null, n: xs.length };
+    return xs.length >= 3 ? { k: Math.round(medianOf(xs) * 100) / 100, n: xs.length } : { k: null, n: xs.length };
   }
   /* Spätes Essen und Schlaf: pro Tag letzte Mahlzeit, Schlaf der folgenden Nacht (Schlaf liegt unter dem Aufwachtag) */
   function lateEat(model, rows) {
@@ -1753,7 +1869,8 @@
       if (!tms.length) return;
       var last = Math.max.apply(null, tms), late = 0;
       r.meals.forEach(function (m) { var t = tmin(m.t); if (t !== null && t >= 1200) late += m.kcal; });
-      out.push({ day: r.day, last: last, late: Math.round(late), sl: sl, hrv: nx.nr ? nx.nr.hrv : null, rhr: (nx.nr && nx.nr.hr) || sl.hrMin || null, evenKcal: r0(r.st.k) });
+      var st = sleepStats(sl), bd = bodyOf(p, r.day);
+      out.push({ day: r.day, last: last, late: Math.round(late), sl: sl, st: st, hrv: nx.nr ? nx.nr.hrv : null, rhr: st.hrMin || sl.hrMin || (nx.nr && nx.nr.hr) || null, evHr: bd && bd.hr ? bd.hr.ev : null, evenKcal: r0(r.st.k) });
     });
     return out;
   }
@@ -1762,33 +1879,121 @@
     return B.map(function (b) {
       var xs = list.filter(function (x) { return x.last >= b[1] && x.last < b[2]; });
       var av = function (f) { var v = xs.map(f).filter(function (z) { return z !== null && z !== undefined; }); return v.length ? v.reduce(function (a, c) { return a + c; }, 0) / v.length : null; };
-      return { label: b[0], n: xs.length, score: av(function (x) { return x.sl.score; }), deep: av(function (x) { return x.sl.deep; }), tot: av(function (x) { return x.sl.tot; }), hrv: av(function (x) { return x.hrv; }), rhr: av(function (x) { return x.rhr; }), intr: av(function (x) { return x.sl.intr; }) };
+      return { label: b[0], n: xs.length, score: av(function (x) { return x.sl.score; }), deep: av(function (x) { return x.sl.deep; }), tot: av(function (x) { return x.sl.tot; }), hrv: av(function (x) { return x.hrv; }), rhr: av(function (x) { return x.rhr; }), intr: av(function (x) { return x.sl.intr; }), lat: av(function (x) { return x.st.lat; }), hr2: av(function (x) { return x.st.hr2; }), eff: av(function (x) { return x.sl.bed ? 100 * x.sl.tot / x.sl.bed : null; }) };
+    });
+  }
+  /* Puls nach Mahlzeiten: wie weit liegt der Puls (Uhr, 5-Minuten-Mittel) nach dem Essen über dem Wert davor, und wie lange? Einheiten und Schlaf werden ausgeklammert. */
+  function mealPulse(model, rows) {
+    var H = model.hr && model.hr.days; if (!H) return [];
+    var p = model.profile, out = [];
+    rows.forEach(function (r) {
+      var bins = H[r.day]; if (!bins || bins.length < 100 || !r.groups) return;
+      var b = bodyOf(p, r.day) || {}, rh = (b.nr && b.nr.hr) || (b.sleep && b.sleep.hrMin) || 60;
+      var e = hrEnergy(p, r.day, bins, (model.hr.exs || []), rh, 'off'), arr = e.arr, exm = e.exm;
+      var gs = r.groups.filter(function (g) { return g.t !== null && g.kind !== 'during' && g.kcal >= 250; }).sort(function (a, c) { return a.t - c.t; });
+      var allT = r.groups.filter(function (g) { return g.t !== null; }).map(function (g) { return g.t; }).sort(function (a, c) { return a - c; });
+      var firstEx = function (from) { for (var k = Math.floor(from / 5); k < 288; k++) if (exm[k]) return k * 5; return 9999; };
+      var win = function (c, w) { var v = []; for (var k = Math.floor((c - w) / 5); k <= Math.floor((c + w) / 5); k++) if (k >= 0 && k < 288 && arr[k] !== null && !exm[k]) v.push(arr[k]); return v.length ? v.reduce(function (x, y) { return x + y; }, 0) / v.length : null; };
+      gs.forEach(function (g) {
+        var pv = []; for (var k = Math.floor((g.t - 60) / 5); k < Math.floor(g.t / 5); k++) if (k >= 0 && arr[k] !== null && !exm[k]) pv.push(arr[k]);
+        if (pv.length < 3) return;
+        var pre = pv.reduce(function (x, y) { return x + y; }, 0) / pv.length;
+        var nextMeal = allT.filter(function (x) { return x > g.t + 20; })[0] || 9999, ex = firstEx(g.t + 5), lim = Math.min(g.t + 240, nextMeal, ex, 1439);
+        var d = {}; [30, 60, 90, 120, 180, 240].forEach(function (m) { var v = g.t + m <= lim ? win(g.t + m, 10) : null; d[m] = v === null ? null : v - pre; });
+        var peak = null, pk = 0;
+        for (var k2 = Math.floor((g.t + 10) / 5); k2 <= Math.floor(Math.min(g.t + 120, lim) / 5); k2++) if (arr[k2] !== null && !exm[k2] && (peak === null || arr[k2] - pre > peak)) { peak = arr[k2] - pre; pk = k2 * 5 - g.t; }
+        var back = null, cut = null;
+        for (var k3 = Math.floor((g.t + 15) / 5); k3 * 5 <= lim; k3++) {
+          var tri = [arr[k3], arr[k3 + 1], arr[k3 + 2]];
+          if (tri.some(function (x, i) { return x === null || exm[k3 + i]; })) continue;
+          if ((tri[0] + tri[1] + tri[2]) / 3 <= pre + 3) { back = k3 * 5 - g.t; break; }
+        }
+        if (back === null) cut = lim < g.t + 240 ? (lim === nextMeal ? 'bis zur nächsten Mahlzeit' : lim === ex ? 'bis zur nächsten Einheit' : 'bis Tagesende') + ' (' + (lim - g.t) + ' min) nicht abgeklungen' : 'nach 240 min nicht abgeklungen';
+        out.push({ day: r.day, g: g, pre: pre, d: d, peak: peak, pk: pk, back: back, note: cut });
+      });
+    });
+    return out;
+  }
+  function mealPulseStats(list) {
+    var B = [['unter 500 kcal', 0, 500], ['500 bis 800 kcal', 500, 800], ['über 800 kcal', 800, 99999]];
+    return B.map(function (b) {
+      var xs = list.filter(function (x) { return x.g.kcal >= b[1] && x.g.kcal < b[2]; });
+      var av = function (f) { var v = xs.map(f).filter(function (z) { return z !== null && z !== undefined; }); return v.length ? v.reduce(function (a, c) { return a + c; }, 0) / v.length : null; };
+      return { label: b[0], n: xs.length, peak: av(function (x) { return x.peak; }), d60: av(function (x) { return x.d[60]; }), d120: av(function (x) { return x.d[120]; }), back: av(function (x) { return x.back; }), backN: xs.filter(function (x) { return x.back !== null; }).length };
     });
   }
   function bodyExport(model, rows, ln) {
-    var p = model.profile, any = rows.filter(function (r) { var b = bodyOf(p, r.day); return b && (b.sleep || b.nr || b.kcalHr || b.rhr); });
+    var p = model.profile, any = rows.filter(function (r) { var b = bodyOf(p, r.day); return b && (b.sleep || b.nr || b.kcalHr || b.hr); });
     if (!any.length) return;
+    var f = function (v, d) { return v === null || v === undefined ? '' : (d ? de(v, d) : String(Math.round(v))); };
     ln(); ln('## Körperdaten (Polar-Uhr)'); ln();
-    ln('Schlaf wird dem Tag des Aufwachens zugeordnet (Zeile 20.05. = Nacht auf den 20.05.). HRV = nächtlicher Durchschnitt in ms (RMSSD), Ruhepuls nachts in bpm. Die HRV-Einordnung vergleicht mit dem eigenen Schnitt der letzten 28 Tage. Energie aus Puls ist eine Schätzung aus dem Tagespuls (bei Einheiten mit Pulsgurt der Puls des Gurts).');
-    ln();
-    ln('| Datum | Schlaf gesamt | Ins Bett / Aufgestanden | Tief | REM | Wach | Schlafscore | HRV ms | HRV-Einordnung | Ruhepuls nachts | Tagesenergie aus Puls kcal | Schritte |');
-    ln('|---|---|---|---|---|---|---|---|---|---|---|---|');
+    ln('Schlaf wird dem Tag des Aufwachens zugeordnet (Zeile 20.05. = Nacht auf den 20.05.). „Schlafzeit“ ist die Zeit ohne Wachphasen, „Zeit im Bett“ enthält sie (vom Einschlafen bis zum Aufwachen). Schlafeffizienz = Schlafzeit geteilt durch Zeit im Bett. HRV = nächtlicher Durchschnitt in ms (RMSSD), verglichen mit dem eigenen Schnitt der letzten 28 Tage. Schlafpuls = Puls im Schlaf (5-Minuten-Mittel). Pulsgrenzen: Max-Puls ' + hrMaxOf(p) + ' bpm (Schätzung), Zonen in Prozent davon. Der Tagespuls stammt von der Uhr am Handgelenk; während Einheiten mit Pulsgurt wird der Puls des Gurts verwendet.');
+    ln(); ln('### Schlaf'); ln();
+    ln('| Datum | Zeit im Bett | Schlafzeit | Einschlafen bis Aufwachen | Einschlafdauer min | Wach min (Phasen) | Tief min (%) | REM min (%) | Leicht min | Effizienz % | Polar-Schlafscore | Bewertung | Schlaf vs. üblich | HRV ms | HRV-Einordnung |');
+    ln('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|');
+    var cs = { 1: 'weit darunter', 2: 'darunter', 3: 'wie üblich', 4: 'darüber', 5: 'weit darüber' };
     any.forEach(function (r) {
       var b = bodyOf(p, r.day), sl = b.sleep, h = hrvStatus(p, r.day);
-      ln('| ' + r.day + ' | ' + (sl ? hm(sl.tot) : '') + ' | ' + (sl ? sl.st + ' / ' + sl.en : '') + ' | ' + (sl ? sl.deep + ' min' : '') + ' | ' + (sl ? sl.rem + ' min' : '') + ' | ' + (sl ? sl.intr + ' min' : '') + ' | ' + (sl && sl.score !== null && sl.score !== undefined ? sl.score : '') + ' | ' + (h ? h.v : '') + ' | ' + (h ? ({ low: 'niedrig', ok: 'normal', high: 'hoch', unklar: 'zu wenig Daten' }[h.st]) : '') + ' | ' + ((b.nr && b.nr.hr) || (sl && sl.hrMin) || '') + ' | ' + (b.kcalHr ? b.kcalHr + (b.cov < 70 ? ' (nur ' + b.cov + ' % Pulsdaten)' : '') : '') + ' | ' + (b.steps || '') + ' |');
+      if (!sl && !h) return;
+      var S = sleepStats(sl), tot = sl ? sl.tot || 1 : 1, bed = sl ? (sl.bed || sl.tot + sl.intr) : null;
+      ln('| ' + r.day + ' | ' + (bed ? hm(bed) : '') + ' | ' + (sl ? hm(sl.tot) : '') + ' | ' + (sl ? sl.st + ' bis ' + sl.en : '') + ' | ' + f(S.lat) + ' | ' + (sl ? sl.intr + (S.wakes !== undefined ? ' (' + S.wakes + ')' : '') : '') + ' | ' + (sl ? sl.deep + ' (' + r0(100 * sl.deep / tot) + ')' : '') + ' | ' + (sl ? sl.rem + ' (' + r0(100 * sl.rem / tot) + ')' : '') + ' | ' + (sl ? sl.light : '') + ' | ' + (bed ? r0(100 * sl.tot / bed) : '') + ' | ' + (sl && sl.score !== null && sl.score !== undefined ? sl.score : '') + ' | ' + (sl ? sleepLabel(sl) : '') + ' | ' + (sl && sl.charge ? cs[Math.round(sl.charge)] || '' : '') + ' | ' + (h ? h.v : '') + ' | ' + (h ? ({ low: 'niedrig', ok: 'normal', high: 'hoch', unklar: 'zu wenig Daten' }[h.st]) : '') + ' |');
+    });
+    ln(); ln('### Puls, Ruhepuls und Energie'); ln();
+    ln('| Datum | Tiefster Schlafpuls | Ø Schlafpuls | Ø Puls erste 2 h im Bett | Ø Puls Tag | Höchster Puls | Ø Puls 20 bis 23 Uhr | Minuten Zone 1 bis 2 (50–70 %) | Minuten Zone 3 (70–80 %) | Minuten Zone 4 bis 5 (ab 80 %) | davon Pulsgurt min | Energie aus Puls kcal | Schritte |');
+    ln('|---|---|---|---|---|---|---|---|---|---|---|---|---|');
+    any.forEach(function (r) {
+      var b = bodyOf(p, r.day), sl = b.sleep, S = sleepStats(sl), H = b.hr || {}, z = H.z || [];
+      if (!sl && !b.hr && !b.kcalHr) return;
+      ln('| ' + r.day + ' | ' + f(S.hrMin || (sl && sl.hrMin)) + ' | ' + f(S.hrAvg || (sl && sl.hrAvg)) + ' | ' + f(S.hr2) + ' | ' + f(H.avg) + ' | ' + f(H.max) + ' | ' + f(H.ev) + ' | ' + (z.length ? (z[1] + z[2]) : '') + ' | ' + (z.length ? z[3] : '') + ' | ' + (z.length ? z[4] + z[5] : '') + ' | ' + (b.strapMin || '') + ' | ' + (b.kcalHr ? b.kcalHr + (b.cov < 70 ? (r.day === model.today ? ' (Tag noch nicht vorbei)' : ' (nur ' + b.cov + ' % Pulsdaten)') : '') : '') + ' | ' + (b.steps || '') + ' |');
     });
     var le = lateEat(model, rows);
     if (le.length) {
       ln(); ln('### Abendessen und Schlaf der folgenden Nacht'); ln();
-      ln('| Datum | Letzte Mahlzeit | kcal ab 20:00 Uhr | Schlafdauer | Tiefschlaf min | Wach min | Schlafscore | HRV ms | Ruhepuls nachts |');
-      ln('|---|---|---|---|---|---|---|---|---|');
-      le.forEach(function (x) { ln('| ' + x.day + ' | ' + tfmt(x.last) + ' Uhr | ' + x.late + ' | ' + hm(x.sl.tot) + ' | ' + x.sl.deep + ' | ' + x.sl.intr + ' | ' + (x.sl.score === null || x.sl.score === undefined ? '' : x.sl.score) + ' | ' + (x.hrv || '') + ' | ' + (x.rhr || '') + ' |'); });
+      ln('| Datum | Letzte Mahlzeit | kcal ab 20:00 Uhr | Ø Puls 20 bis 23 Uhr | Einschlafdauer min | Schlafzeit | Tiefschlaf min | Wach min | Schlafscore | HRV ms | Tiefster Schlafpuls | Ø Schlafpuls erste 2 h |');
+      ln('|---|---|---|---|---|---|---|---|---|---|---|---|');
+      le.forEach(function (x) { ln('| ' + x.day + ' | ' + tfmt(x.last) + ' Uhr | ' + x.late + ' | ' + f(x.evHr) + ' | ' + f(x.st.lat) + ' | ' + hm(x.sl.tot) + ' | ' + x.sl.deep + ' | ' + x.sl.intr + ' | ' + (x.sl.score === null || x.sl.score === undefined ? '' : x.sl.score) + ' | ' + (x.hrv || '') + ' | ' + f(x.rhr) + ' | ' + f(x.st.hr2) + ' |'); });
       ln();
       ln('Durchschnitt nach Uhrzeit der letzten Mahlzeit (nur Gruppen mit Daten, wenige Nächte sind kein Beweis):'); ln();
-      ln('| Letzte Mahlzeit | Nächte | Schlafscore | Tiefschlaf min | Schlafdauer | Wach min | HRV ms | Ruhepuls nachts |');
-      ln('|---|---|---|---|---|---|---|---|');
-      var f = function (v, d) { return v === null ? '–' : de(v, d || 0); };
-      lateBuckets(le).forEach(function (b) { if (b.n) ln('| ' + b.label + ' | ' + b.n + ' | ' + f(b.score) + ' | ' + f(b.deep) + ' | ' + (b.tot === null ? '–' : hm(b.tot)) + ' | ' + f(b.intr) + ' | ' + f(b.hrv) + ' | ' + f(b.rhr) + ' |'); });
+      ln('| Letzte Mahlzeit | Nächte | Schlafscore | Tiefschlaf min | Schlafzeit | Wach min | Einschlafdauer min | Effizienz % | HRV ms | Tiefster Schlafpuls | Ø Puls erste 2 h |');
+      ln('|---|---|---|---|---|---|---|---|---|---|---|');
+      lateBuckets(le).forEach(function (b) { if (b.n) ln('| ' + b.label + ' | ' + b.n + ' | ' + f(b.score) + ' | ' + f(b.deep) + ' | ' + (b.tot === null ? '–' : hm(b.tot)) + ' | ' + f(b.intr) + ' | ' + f(b.lat) + ' | ' + f(b.eff) + ' | ' + f(b.hrv) + ' | ' + f(b.rhr) + ' | ' + f(b.hr2) + ' |'); });
+    }
+    var f2 = function (v) { return v === null || v === undefined ? '' : (v > 0 ? '+' : '') + Math.round(v); };
+    var hd = model.hr && model.hr.days ? rows.filter(function (r) { return model.hr.days[r.day] && model.hr.days[r.day].length > 20; }).slice(-90) : [];
+    if (hd.length) {
+      ln(); ln('### Pulsverlauf pro Tag (Stundenmittel in bpm, Uhr am Handgelenk)'); ln();
+      ln('Jede Spalte ist der Durchschnitt der Pulsmessung in dieser Stunde (Uhrzeit = Beginn der Stunde). Leer = keine Messung. Einheiten sind unten angegeben, in diesen Stunden ist der Puls durch das Training erhöht. Schlafstunden gehören zur Nacht davor, der Puls fällt dort auf den Ruhepuls.'); ln();
+      var hh = []; for (var q = 0; q < 24; q++) hh.push(q < 10 ? '0' + q : '' + q);
+      ln('| Datum | ' + hh.join(' | ') + ' | Einheiten |'); ln('|---|' + hh.map(function () { return '---'; }).join('|') + '|---|');
+      hd.forEach(function (r) {
+        var bins = model.hr.days[r.day], sum = [], cnt = []; for (var q2 = 0; q2 < 24; q2++) { sum.push(0); cnt.push(0); }
+        bins.forEach(function (x) { var h = Math.floor(x[0] / 60); if (h >= 0 && h < 24) { sum[h] += x[1]; cnt[h]++; } });
+        var b = bodyOf(model.profile, r.day) || {}, ex = (b.exs || []).slice().sort(function (x, y) { return x.tm < y.tm ? -1 : 1; }).map(function (x) { return x.tm + ' ' + x.min + ' min' + (x.avg ? ' Ø ' + x.avg : ''); }).join('; ');
+        ln('| ' + r.day + ' | ' + sum.map(function (v, i) { return cnt[i] ? Math.round(v / cnt[i]) : ''; }).join(' | ') + ' | ' + ex + ' |');
+      });
+    }
+    var mp = mealPulse(model, rows);
+    if (mp.length) {
+      ln(); ln('### Puls nach Mahlzeiten'); ln();
+      ln('Pro Mahlzeit (ab 250 kcal, ohne „Beim Training“): Puls im Mittel der 60 Minuten davor und die Abweichung danach (Δ in bpm, Mittel von ±10 Minuten um den Zeitpunkt). „Zurück nach“ ist, wie viele Minuten es dauert, bis der Puls wieder höchstens 3 bpm über dem Wert davor liegt (Mittel aus 15 Minuten). Zeiten mit Einheit sind ausgeklammert, die Beobachtung endet bei der nächsten Mahlzeit, der nächsten Einheit oder nach 240 Minuten. Der Puls wird auch von Bewegung, Koffein, Stress, Wärme und Schlafmangel beeinflusst, das ist nur ein Hinweis auf die Verdauungsarbeit, kein Messwert dafür.'); ln();
+      ln('| Datum | Mahlzeit | Uhrzeit | kcal | Carbs g | Fett g | Eiweiß g | Puls davor | Δ +30 | Δ +60 | Δ +90 | Δ +120 | Δ +180 | Δ +240 | Spitze (Δ nach min) | Zurück nach min | Hinweis |');
+      ln('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|');
+      mp.forEach(function (x) { ln('| ' + x.day + ' | ' + x.g.label + ' | ' + tfmt(x.g.t) + ' | ' + Math.round(x.g.kcal) + ' | ' + Math.round(x.g.c) + ' | ' + Math.round(x.g.f) + ' | ' + Math.round(x.g.p) + ' | ' + Math.round(x.pre) + ' | ' + f2(x.d[30]) + ' | ' + f2(x.d[60]) + ' | ' + f2(x.d[90]) + ' | ' + f2(x.d[120]) + ' | ' + f2(x.d[180]) + ' | ' + f2(x.d[240]) + ' | ' + (x.peak === null ? '' : f2(x.peak) + ' (' + x.pk + ')') + ' | ' + (x.back === null ? '' : x.back) + ' | ' + (x.note || '') + ' |'); });
+      ln(); ln('Durchschnitt nach Mahlzeitengröße (wenige Mahlzeiten sind kein Beweis):'); ln();
+      ln('| Größe | Mahlzeiten | Ø Spitze Δ bpm | Ø Δ nach 60 min | Ø Δ nach 120 min | Ø Minuten bis zurück | davon zurückgekehrt |'); ln('|---|---|---|---|---|---|---|');
+      mealPulseStats(mp).forEach(function (b) { if (b.n) ln('| ' + b.label + ' | ' + b.n + ' | ' + f2(b.peak) + ' | ' + f2(b.d60) + ' | ' + f2(b.d120) + ' | ' + (b.back === null ? '' : Math.round(b.back)) + ' | ' + b.backN + ' von ' + b.n + ' |'); });
+    }
+
+    var rc = rows.map(function (r) { return { r: r, rc: recoveryOf(model, r.day), ri: rechargeInfo((bodyOf(model.profile, r.day) || {}).nr) }; }).filter(function (x) { return (x.rc && x.rc.score !== null) || x.ri; });
+    if (rc.length) {
+      ln(); ln('### Erholung und Essen des Vortags'); ln();
+      ln('Erholung = eigener Wert 0 bis 100 aus HRV (40 %), Ruhepuls (25 %), Schlaf (25 %) und Atmung (10 %), jeweils gegen den eigenen Schnitt der letzten Nächte; ab 67 gut, ab 34 mittel. Recharge = Polar Nightly Recharge Status 1 (sehr schlecht) bis 6 (sehr gut), ANS = ANS-Charge -10 bis +10 (Herzschlag und HRV der Nacht gegen die letzten 28 Tage). Die Spalten „Vortag“ zeigen, was am Tag davor gegessen und trainiert wurde (Training in Minuten, Energie und Carbs gegessen gegen Ziel). Der Zusammenhang ist nur eine Beobachtung, Stress, Krankheit und Schlafzeit spielen mit hinein.'); ln();
+      ln('| Datum (Aufwachen) | Erholung | Recharge (Polar) | ANS | HRV ms | Ruhepuls | Schlafscore | Vortag Training min | Vortag kcal (Ziel) | Vortag Carbs g (Ziel) | Vortag letzte Mahlzeit |'); ln('|---|---|---|---|---|---|---|---|---|---|---|');
+      rc.forEach(function (x) {
+        var d = x.r.day, b = bodyOf(model.profile, d) || {}, pr = analyze(model, addDays(d, -1), addDays(d, -1))[0], lastT = '';
+        if (pr && pr.groups) { var ts = pr.groups.filter(function (g) { return g.t !== null && g.kind !== 'during'; }).map(function (g) { return g.t; }); if (ts.length) lastT = tfmt(Math.max.apply(null, ts)); }
+        ln('| ' + d + ' | ' + (x.rc && x.rc.score !== null ? x.rc.score + ' (' + x.rc.label + ')' : '') + ' | ' + (x.ri && x.ri.s ? x.ri.s + ' (' + x.ri.label + ')' : '') + ' | ' + (x.ri && x.ri.ans !== null ? x.ri.ans : '') + ' | ' + (b.nr && b.nr.hrv ? Math.round(b.nr.hrv) : '') + ' | ' + (restVal(b) || '') + ' | ' + (b.sleep && b.sleep.score != null ? b.sleep.score : '') + ' | ' + (pr && pr.trainMin ? pr.trainMin : '') + ' | ' + (pr && pr.n ? r0(pr.st.k) + ' (' + pr.t.kcal + ')' : '') + ' | ' + (pr && pr.n ? r0(pr.st.c) + ' (' + pr.t.c + ')' : '') + ' | ' + lastT + ' |');
+      });
     }
   }
 
@@ -1810,7 +2015,9 @@
     '- Körpergewicht: Tageswerte schwanken durch Wasser, Verdauung und Glykogen leicht um 0,5 bis 1,5 kg. Aussagekräftig sind Trends über mehrere Tage. Fehlen Gewichtswerte, nicht raten.',
     '- Gemüse und Obst mit dem Zusatz „(gegart)“ wurden gekocht, gedünstet oder gebraten gegessen, alle anderen roh. Die Nährwerte sind die Angaben der Datenbank (je 100 g) und wurden dafür nicht umgerechnet. Berücksichtige bei Verträglichkeit und Timing rund ums Training, dass gegartes Gemüse meist leichter verdaulich ist als rohes.',
     '- Kommentare des Sportlers (Abschnitt „Kommentare“ und in den Tagesdetails) erklären oft Auffälligkeiten, zum Beispiel Schlaf, Krankheit, Wettkampf, Stress oder Besonderheiten beim Essen. Beziehe sie in deine Analyse ein, behandle sie aber als Selbstauskunft.',
-    '- Körperdaten (Abschnitt „Körperdaten (Polar-Uhr)“, falls vorhanden) stammen von der Polar-Uhr: Schlaf, nächtliche HRV, Ruhepuls und Energie aus dem Tagespuls. Prüfe, ob Essensmuster mit schlechterem Schlaf, niedriger HRV oder höherem Ruhepuls zusammenhängen, zum Beispiel späte oder große Abendmahlzeiten (Tabelle „Abendessen und Schlaf der folgenden Nacht“), ab welcher Uhrzeit sich der Schlaf verschlechtert, viel Zucker oder wenig Carbs am Abend, zu wenig Energie nach harten Einheiten. Zufall und andere Einflüsse (Training, Stress, Alkohol, Temperatur) sind bei wenigen Nächten wahrscheinlich, benenne die Unsicherheit.',
+    '- Körperdaten (Abschnitt „Körperdaten (Polar-Uhr)“, falls vorhanden) stammen von der Polar-Uhr: Schlaf, nächtliche HRV, Ruhepuls und Energie aus dem Tagespuls. Prüfe, ob Essensmuster mit schlechterem Schlaf (Schlafzeit, Tiefschlaf, Wachphasen, Einschlafdauer, Schlafscore), niedriger HRV, höherem Ruhepuls oder erhöhtem Puls in den ersten Stunden des Schlafs (Verdauung) und am Abend zusammenhängen, zum Beispiel späte oder große Abendmahlzeiten (Tabelle „Abendessen und Schlaf der folgenden Nacht“), ab welcher Uhrzeit sich der Schlaf verschlechtert, viel Zucker oder wenig Carbs am Abend, zu wenig Energie nach harten Einheiten. Zufall und andere Einflüsse (Training, Stress, Alkohol, Temperatur) sind bei wenigen Nächten wahrscheinlich, benenne die Unsicherheit.',
+    '- Erholung: Die Tabelle „Erholung und Essen des Vortags“ stellt den Erholungswert (eigener Wert und Polar Nightly Recharge) dem Training und Essen des Vortags gegenüber. Suche Muster, etwa ob wenig Energie oder Carbs nach Training, späte oder sehr große Mahlzeiten mit schlechterer Erholung zusammenfallen, und ob mehrere Tage in Folge niedrige Erholung auf zu viel Belastung hindeuten. Nenne die Unsicherheit, der Wert ist eine Schätzung.',
+    '- Pulsverlauf und Verdauung: Die Tabellen „Pulsverlauf pro Tag“ (Stundenmittel) und „Puls nach Mahlzeiten“ zeigen, wie weit und wie lange der Puls nach einer Mahlzeit über dem Wert davor liegt. Schätze daraus, wie lange der Körper nach Mahlzeiten verschiedener Größe und Zusammensetzung (Fett, Carbs, Eiweiß, Uhrzeit) mit erhöhtem Puls arbeitet, und ob große, fettreiche oder späte Mahlzeiten länger nachwirken. Die Daten sind 5-Minuten-Mittel der Uhr am Handgelenk, andere Einflüsse sind groß, nenne die Unsicherheit und vermeide feste Zahlen aus wenigen Mahlzeiten.',
     '- Tage ohne Einträge sind vermutlich nicht dokumentiert und keine Fastentage. Frage nach, wenn dir Informationen fehlen.',
     '- Keine Diagnosen und keine medizinischen Aussagen. Bei gesundheitlichen Fragen verweise auf Ärztin oder Arzt.',
     '- Antworte auf Deutsch, klar gegliedert, und belege Aussagen mit konkreten Tagen und Zahlen aus den Daten.'
@@ -1904,7 +2111,8 @@
       if (!r.n && !r.sess.length) { ln('Keine Einträge für diesen Tag.'); if (dnote) ln('- Kommentar des Sportlers: ' + dnote.replace(/\s*\n+\s*/g, ' / ')); return; }
       if (dnote) ln('- Kommentar des Sportlers: ' + dnote.replace(/\s*\n+\s*/g, ' / '));
       var bd = bodyOf(p, r.day);
-      if (bd && (bd.sleep || bd.nr)) { var hv = hrvStatus(p, r.day); ln('- Letzte Nacht: ' + (bd.sleep ? 'Schlaf ' + hm(bd.sleep.tot) + ' (' + bd.sleep.st + ' bis ' + bd.sleep.en + ', Tief ' + bd.sleep.deep + ' min, REM ' + bd.sleep.rem + ' min, wach ' + bd.sleep.intr + ' min' + (bd.sleep.score != null ? ', Score ' + bd.sleep.score : '') + ')' : '') + (hv ? '; HRV ' + hv.v + ' ms (' + ({ low: 'niedrig', ok: 'normal', high: 'hoch', unklar: 'unklar' }[hv.st]) + ')' : '')); }
+      if (bd && (bd.sleep || bd.nr)) { var hv = hrvStatus(p, r.day), sx = bd.sleep, sS = sleepStats(sx); ln('- Letzte Nacht: ' + (sx ? 'Schlafzeit ' + hm(sx.tot) + ', im Bett ' + hm(sx.bed || sx.tot + sx.intr) + ' (' + sx.st + ' bis ' + sx.en + ', Tief ' + sx.deep + ' min, REM ' + sx.rem + ' min, wach ' + sx.intr + ' min' + (sx.score != null ? ', Polar-Score ' + sx.score : '') + (sS.hrMin ? ', tiefster Schlafpuls ' + sS.hrMin + ' bpm' : '') + ')' : '') + (hv ? '; HRV ' + hv.v + ' ms (' + ({ low: 'niedrig', ok: 'normal', high: 'hoch', unklar: 'unklar' }[hv.st]) + ')' : '')); }
+      if (bd && bd.hr) ln('- Puls des Tages: Ø ' + bd.hr.avg + ' bpm, Höchstwert ' + bd.hr.max + ' bpm' + (bd.hr.ev ? ', Ø 20 bis 23 Uhr ' + bd.hr.ev + ' bpm' : ''));
       ln('- Alltagsaktivität: ' + r.t.lvl + ' von 5 (' + LVL_NAME[r.t.lvl] + ')');
       ln('- Tagestyp: ' + r.t.dayType + '. Tagesziel: ' + r.t.kcal + ' kcal, ' + r.t.c + ' g Carbs (' + r.t.gkg + ' g/kg), ' + r.t.p + ' g Eiweiß, ' + r.t.f + ' g Fett');
       ln('- Gegessen: ' + r0(r.st.k) + ' kcal, ' + r0(r.st.c) + ' g Carbs, ' + r0(r.st.p) + ' g Eiweiß, ' + r0(r.st.f) + ' g Fett, ' + r0(r.st.fi) + ' g Ballaststoffe, Gemüse ' + r0(r.st.veg) + ' g, Obst ' + r0(r.st.fruit) + ' g' + (r.st.vegCook > 0 || r.st.fruitCook > 0 ? ' (davon gegart: Gemüse ' + r0(r.st.vegCook) + ' g, Obst ' + r0(r.st.fruitCook) + ' g)' : ''));
@@ -1969,7 +2177,7 @@
     isCommute: isCommute, bmr: bmr, mapType: mapType, lvFromLoad: lvFromLoad, intensityFromTss: intensityFromTss, parseWorkoutText: parseWorkoutText, zonesOf: zonesOf, macroPct: macroPct, macroGkg: macroGkg, GKG_LIM: GKG_LIM, guessGroup: guessGroup, ZONE_NAMES: ZONE_NAMES, ZONE_UPPER: ZONE_UPPER, sessInfo: sessInfo, daySessions: daySessions, target: target,
     parseLine: parseLine, dayStats: dayStats, ampel: ampel, analyze: analyze,
     DEF_MT: DEF_MT, KINDS: KINDS, tmin: tmin, tfmt: tfmt, hmText: hmText, trainWin: trainWin, guessKind: guessKind, mealPlan: mealPlan, matchMeals: matchMeals, slotKind: slotKind, slotInst: slotInst, slotLabel: slotLabel, relLabel: relLabel, fuelCheck: fuelCheck,
-    normSplits: normSplits, normPlanned: normPlanned, normRules: normRules, ruleLines: ruleLines, rulesPrompt: rulesPrompt, SHAKE_DEF: SHAKE_DEF, glucoseOf: glucoseOf, exportMd: exportMd, polarK: polarK, bodyOf: bodyOf, sleepCompact: sleepCompact, sleepLabel: sleepLabel, sleepNote: sleepNote, hm: hm, hrvStatus: hrvStatus, hrEnergy: hrEnergy, polarCalib: polarCalib, lateEat: lateEat, lateBuckets: lateBuckets, PAL: PAL, LVL_NAME: LVL_NAME, LVL_DESC: LVL_DESC, nowMinutes: nowMinutes, groupMeals: groupMeals, pieSvg: pieSvg, pieCaption: pieCaption, pieLegend: pieLegend, dayChartSvg: dayChartSvg, dayChartHtml: dayChartHtml, dayReview: dayReview, reviewHtml: reviewHtml, parseLabel: parseLabel,
+    normSplits: normSplits, normPlanned: normPlanned, normRules: normRules, ruleLines: ruleLines, rulesPrompt: rulesPrompt, SHAKE_DEF: SHAKE_DEF, glucoseOf: glucoseOf, exportMd: exportMd, sleepStats: sleepStats, recoveryOf: recoveryOf, recStat: recStat, rechargeInfo: rechargeInfo, mealPulse: mealPulse, mealPulseStats: mealPulseStats, sleepAssess: sleepAssess, hrStats: hrStats, hrMaxOf: hrMaxOf, polarK: polarK, bodyOf: bodyOf, sleepCompact: sleepCompact, sleepLabel: sleepLabel, sleepNote: sleepNote, hm: hm, hrvStatus: hrvStatus, hrEnergy: hrEnergy, polarCalib: polarCalib, lateEat: lateEat, lateBuckets: lateBuckets, PAL: PAL, LVL_NAME: LVL_NAME, LVL_DESC: LVL_DESC, nowMinutes: nowMinutes, groupMeals: groupMeals, pieSvg: pieSvg, pieCaption: pieCaption, pieLegend: pieLegend, dayChartSvg: dayChartSvg, dayChartHtml: dayChartHtml, dayReview: dayReview, reviewHtml: reviewHtml, parseLabel: parseLabel,
     noteOf: noteOf, notesInRange: notesInRange, reportHtml: reportHtml, reportParts: reportParts, METRICS: METRICS, trendChartSvg: trendChartSvg, trendTableHtml: trendTableHtml, trendDayHtml: trendDayHtml, wSorted: wSorted, weightStats: weightStats, weightChartSvg: weightChartSvg, wTrendAt: wTrendAt, dayListHtml: dayListHtml, toCsv: toCsv, chartSvg: chartSvg
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = API;

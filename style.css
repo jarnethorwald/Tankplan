@@ -490,3 +490,51 @@ html.xo-lock, html.xo-lock body { overflow: hidden; }
 .tbl { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
 .tbl th, .tbl td { text-align: left; padding: 5px 4px; border-bottom: 1px solid var(--line); }
 .tbl th { color: var(--muted); font-weight: 600; font-size: 12px; }
+
+/* Schlaf- und Pulsdiagramme (v44) */
+.chc { touch-action: pan-y; cursor: crosshair; margin-top: 6px; color: var(--ink); }
+.chread { min-height: 1.3em; margin: 4px 0 0; }
+.alist { display: grid; gap: 8px; margin-top: 6px; }
+.arow { display: grid; grid-template-columns: 12px 1fr; gap: 8px; align-items: start; font-size: 14px; }
+.arow > i { width: 10px; height: 10px; border-radius: 50%; margin-top: 5px; }
+.tblw { overflow-x: auto; margin-top: 8px; }
+.tbl tr[data-a] { cursor: pointer; }
+.tbl tr.sel td { background: color-mix(in srgb, var(--accent, #176B55) 12%, transparent); }
+
+/* v45: Körper-Kacheln unter der Makrobox */
+.tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0 0 12px; }
+.tile { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; min-width: 0; padding: 9px 8px 8px; position: relative; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); color: var(--ink); font: inherit; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.tile .tlab { font-size: 11px; letter-spacing: .02em; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile b { font-family: var(--f-display); font-size: 21px; line-height: 1.15; font-weight: 700; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .ts { font-size: 11px; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile.on { background: color-mix(in srgb, var(--tc, var(--accent)) 12%, var(--surface)); border-color: var(--tc, var(--accent)); }
+.tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.bpanel { margin-bottom: 12px; }
+.pnav { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 10px 0 2px; }
+.pnav .btn { width: 44px; min-height: 40px; padding: 0; font-size: 20px; }
+.pwrow { padding: 4px 6px; border-radius: 8px; cursor: pointer; }
+.pwrow.sel { background: color-mix(in srgb, var(--accent) 10%, var(--surface)); }
+.pwl { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+.pwrow .vchart { display: block; width: 100%; height: auto; }
+
+/* v46: Schlaf-Einschätzung als Tabelle */
+.atab .agh { margin: 12px 0 5px; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+.atab .agh:first-child { margin-top: 4px; }
+.agrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 6px; }
+.acell { position: relative; display: flex; flex-direction: column; align-items: flex-start; gap: 1px; min-width: 0; padding: 7px 8px 7px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); color: var(--ink); font: inherit; text-align: left; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.acell i { position: absolute; left: 6px; top: 12px; width: 6px; height: 6px; border-radius: 50%; }
+.acell .an { font-size: 11.5px; color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.acell b { font-size: 14.5px; line-height: 1.25; font-weight: 650; }
+.acell.on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 9%, var(--surface)); }
+.acell:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.atxt { margin: 6px 0 0; padding: 8px 10px; border-left: 3px solid var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface)); border-radius: 0 8px 8px 0; font-size: 13.5px; }
+
+.tile::after { content: ''; position: absolute; top: 9px; right: 9px; width: 8px; height: 8px; border-radius: 50%; background: var(--tc, var(--line)); }
+
+/* v48: Verbrauch nebeneinander */
+.ecmp { cursor: pointer; padding-top: 12px; padding-bottom: 12px; }
+.ecg { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.ec { display: flex; flex-direction: column; min-width: 0; }
+.ec span { font-size: 11.5px; color: var(--muted); }
+.ec b { font-family: var(--f-display); font-size: 21px; line-height: 1.2; font-weight: 700; }
+.ec small { font-size: 11px; color: var(--muted); }
