@@ -188,23 +188,37 @@
     clearTimeout(syncTimer);
     syncTimer = setTimeout(function () { syncNow().catch(function () {}); }, 2500);
   }
+  /* v49: Seitenweiser Abruf. Supabase liefert pro Anfrage höchstens 1000 Zeilen (limit=5000 hilft nicht) und ohne Sortierung
+     kamen früher beliebige Zeilen zurück, die neuesten Tage konnten fehlen. Jetzt feste Sortierung und Seiten, bis nichts mehr kommt. */
+  function pullPaged(path) {
+    var out = [], off = 0, pages = 0;
+    function next() {
+      return SB.rest(path + (path.indexOf('?') < 0 ? '?' : '&') + 'limit=1000&offset=' + off).then(function (r) { return r.json(); }).then(function (rows) {
+        if (!Array.isArray(rows)) throw new Error('Unerwartete Antwort vom Server');
+        if (!rows.length || ++pages > 100) return out;
+        out = out.concat(rows); off += rows.length; return next();
+      });
+    }
+    return next();
+  }
   function pullAll() {
+    var added = 0, gone = {}; S.del.forEach(function (d) { gone[d.t + ':' + d.id] = 1; });
     var tasks = Object.keys(COLS).map(function (tbl) {
-      return SB.rest(tbl + '?select=*&limit=5000').then(function (r) { return r.json(); }).then(function (rows) {
+      return pullPaged(tbl + '?select=*&order=day.desc,id.asc').then(function (rows) {
         var have = {}; S[tbl].forEach(function (x) { have[x.id] = 1; });
-        rows.forEach(function (x) { if (!have[x.id]) { delete x.user_id; x.u = Date.now(); S[tbl].push(x); } });
+        rows.forEach(function (x) { if (!have[x.id] && !gone[tbl + ':' + x.id]) { delete x.user_id; x.u = Date.now(); S[tbl].push(x); have[x.id] = 1; added++; } });
       });
     });
-    tasks.push(SB.rest('weights?select=*&limit=5000').then(function (r) { return r.json(); }).then(function (rows) {
+    tasks.push(pullPaged('weights?select=*&order=day.desc,id.asc').then(function (rows) {
       var have = {}; S.weights.forEach(function (x) { have[x.id] = 1; });
-      (Array.isArray(rows) ? rows : []).forEach(function (x) { if (!have[x.id]) { delete x.user_id; x.kg = +x.kg; x.u = Date.now(); S.weights.push(x); } });
+      rows.forEach(function (x) { if (!have[x.id] && !gone['weights:' + x.id]) { delete x.user_id; x.kg = +x.kg; x.u = Date.now(); S.weights.push(x); have[x.id] = 1; added++; } });
     }).catch(function () {}));
-    tasks.push(SB.rest('custom?select=*').then(function (r) { return r.json(); }).then(function (rows) {
+    tasks.push(pullPaged('custom?select=*&order=id.asc').then(function (rows) {
       var have = {}; S.custom.forEach(function (x) { have[x.id] = 1; });
-      rows.forEach(function (x) { if (!have[x.id] && x.data) { x.data.id = x.id; S.custom.push(x.data); } });
+      rows.forEach(function (x) { if (!have[x.id] && x.data && !gone['custom:' + x.id]) { x.data.id = x.id; S.custom.push(x.data); have[x.id] = 1; added++; } });
     }));
     tasks.push(SB.rest('profile?select=data').then(function (r) { return r.json(); }).then(function (rows) { if (rows[0] && rows[0].data && !S.profileU) { S.profile = fixProfile(rows[0].data); } }));
-    return Promise.all(tasks).then(function () { persist(); });
+    return Promise.all(tasks).then(function () { persist(); return added; });
   }
 
   /* ---------- Gemeinsame Lebensmittel (v38): Tabelle shared_foods in Supabase (update-5.sql) ----------
@@ -2019,7 +2033,7 @@
   }
 
   /* ---------- Mahlzeit auf mehrere Uhrzeiten aufteilen (v29), Fenster hinter den drei Punkten ---------- */
-  var APP_VERSION = 48;
+  var APP_VERSION = 49;
   var SPLIT_KEYS = ['frueh', 'mittag', 'abend', 'snack'], SPLIT_MT = { frueh: 'b', mittag: 'l', abend: 'd', snack: 's' };
   var SPLIT_PRE = { 2: [[50, 50], [60, 40], [70, 30], [30, 70]], 3: [[34, 33, 33], [50, 25, 25], [25, 50, 25], [40, 30, 30]], 4: [[25, 25, 25, 25], [40, 20, 20, 20]] };
   var mo = null, lastSplit = null;
@@ -2754,14 +2768,14 @@
       if (!mail || pw.length < 8) { flash('Bitte E-Mail und ein Passwort mit mindestens 8 Zeichen eingeben.'); return; }
       var p = a === 'login' ? SB.auth('token?grant_type=password', { email: mail, password: pw }) : SB.auth('signup', { email: mail, password: pw });
       p.then(function (j) {
-        if (SB.setSession(j)) { flash('Angemeldet.'); S.last = 0; pullShared(true); return syncNow().then(render); }
+        if (SB.setSession(j)) { flash('Angemeldet.'); S.last = 0; pullShared(true); return pullAll().catch(function () { return 0; }).then(function (n) { if (n) flash('Angemeldet, ' + n + ' Einträge vom Server geladen.'); return syncNow(); }).then(render); }
         flash('Registriert. Bitte bestätige zuerst die E-Mail und melde dich dann an.');
       }).catch(fail);
       return;
     }
     if (a === 'logout') { S.auth = null; persist(); render(); return; }
     if (a === 'syncnow') { S.last = 0; syncNow().then(function () { flash('Gesichert.'); render(); }).catch(fail); return; }
-    if (a === 'pull') { pullAll().then(function () { flash('Daten vom Server geladen.'); }).catch(fail); return; }
+    if (a === 'pull') { pullAll().then(function (n) { flash(n ? n + ' fehlende Einträge vom Server ergänzt.' : 'Alles schon vorhanden, auf dem Server liegt nichts Neues.'); }).catch(fail); return; }
     if (a === 'newlink') {
       S.cfg.token = (window.crypto && crypto.randomUUID ? crypto.randomUUID() : uid()).replace(/-/g, '') + Math.random().toString(36).slice(2, 8); S.cfg.tokenU = Date.now(); persist();
       syncNow().then(function () { flash('Link erstellt.'); }).catch(function (er) { fail(er); });
